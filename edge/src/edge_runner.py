@@ -137,6 +137,7 @@ class EdgePipelineProcessor:
         self.snapshots_dir.mkdir(parents=True, exist_ok=True)
         self.emitted_events: List[Dict[str, Any]] = []
         self._last_preview_push: Dict[str, float] = {}
+        self._held_boxes: Dict[str, List[Tuple[np.ndarray, str, float]]] = {}
         self._preview_pusher: Optional[_AsyncFramePreviewPusher] = None
         if config.cloud.transport.lower() == "https" and config.cloud.api_endpoint:
             self._preview_pusher = _AsyncFramePreviewPusher(
@@ -208,6 +209,20 @@ class EdgePipelineProcessor:
                     if float(max_ious[idx]) < 0.30:
                         conf = float(batch.scores[idx])
                         boxes_labels.append((tuple(batch.boxes_xyxy[idx].tolist()), f"Person {conf:.0%}"))
+
+            # Anti-flicker holdover (up to 1.0s) so seated/partially occluded people stay boxed continuously
+            now_hold = time.time()
+            if boxes_labels:
+                self._held_boxes[cam_id] = [(np.asarray(b, dtype=np.float32), lbl, now_hold) for b, lbl in boxes_labels]
+            else:
+                fresh_held = [
+                    (hb, hlbl, hts)
+                    for hb, hlbl, hts in self._held_boxes.get(cam_id, [])
+                    if (now_hold - hts) <= 1.0
+                ]
+                self._held_boxes[cam_id] = fresh_held
+                for hb, hlbl, _ in fresh_held:
+                    boxes_labels.append((tuple(hb.tolist()), hlbl))
 
             annotated = annotate_monitor_frame(
                 frame_bgr,
@@ -338,7 +353,10 @@ class EdgePipelineProcessor:
                     if pkt is not None:
                         seq_seen[cid] = pkt.frame_seq
                         last_proc[cid] = now
-                        self.process_frame(pkt)
+                        try:
+                            self.process_frame(pkt)
+                        except Exception:
+                            logger.exception("[%s] Frame processing error (continuing)", cid)
                         progressed = True
                 if not progressed:
                     time.sleep(0.015)

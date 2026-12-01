@@ -129,7 +129,7 @@ class OpenCVHogPersonDetector:
 class YoloPersonDetector:
     """Fast deep-learning person detector using Ultralytics YOLO weights for accurate CCTV/seated detection."""
 
-    def __init__(self, config: VexdetEdgeConfig, weights_path: str = "models/yolov8n.pt", conf_thresh: float = 0.22) -> None:
+    def __init__(self, config: VexdetEdgeConfig, weights_path: str = "models/yolov8n.pt", conf_thresh: float = 0.15) -> None:
         from ultralytics import YOLO
 
         self.config = config
