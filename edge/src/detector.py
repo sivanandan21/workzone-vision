@@ -126,6 +126,52 @@ class OpenCVHogPersonDetector:
         )
 
 
+class YoloPersonDetector:
+    """Fast deep-learning person detector using Ultralytics YOLO weights for accurate CCTV/seated detection."""
+
+    def __init__(self, config: VexdetEdgeConfig, weights_path: str = "models/yolov8n.pt", conf_thresh: float = 0.22) -> None:
+        from ultralytics import YOLO
+
+        self.config = config
+        self.conf_thresh = conf_thresh
+        self._model = YOLO(weights_path)
+
+    def detect(self, frame_bgr: np.ndarray) -> DetectionBatch:
+        blur_score = compute_blur_score(frame_bgr)
+        proc = frame_bgr
+        if self.config.enable_clahe:
+            proc = enhance_cctv_frame(proc, self.config.clahe_clip_limit, self.config.clahe_tile_grid)
+
+        res = self._model.predict(proc, classes=[0], conf=self.conf_thresh, imgsz=640, verbose=False)[0]
+        if res.boxes is None or len(res.boxes) == 0:
+            return DetectionBatch(
+                boxes_xyxy=np.empty((0, 4), dtype=np.float32),
+                scores=np.empty((0,), dtype=np.float32),
+                class_ids=np.empty((0,), dtype=np.int32),
+                class_names=[],
+                blur_score=blur_score,
+            )
+
+        boxes_arr = res.boxes.xyxy.cpu().numpy().astype(np.float32)
+        scores_arr = res.boxes.conf.cpu().numpy().astype(np.float32)
+        class_ids = np.ones((len(boxes_arr),), dtype=np.int32)
+        class_names = ["person"] * len(boxes_arr)
+        boxes_arr, scores_arr, class_ids, class_names = deduplicate_detections(
+            boxes_arr,
+            scores_arr,
+            class_ids,
+            class_names,
+            iou_threshold=self.config.dedup_iou_threshold,
+        )
+        return DetectionBatch(
+            boxes_xyxy=boxes_arr,
+            scores=scores_arr,
+            class_ids=class_ids,
+            class_names=class_names,
+            blur_score=blur_score,
+        )
+
+
 class VexdetOnnxDetector:
     """Lightweight ONNX Runtime detector following the VEXDET RF-DETR ONNX contract."""
 

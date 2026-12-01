@@ -17,7 +17,8 @@ import numpy as np
 
 from edge.src.capture import FramePacket, LatestFrameStream, SequentialVideoReader, _normalize_rtsp_source
 from edge.src.config import SystemConfig
-from edge.src.detector import OpenCVHogPersonDetector, PersonDetectorBackend, VexdetOnnxDetector
+from edge.src.detector import DetectionBatch, OpenCVHogPersonDetector, PersonDetectorBackend, VexdetOnnxDetector, YoloPersonDetector
+from edge.src.vision_utils import compute_iou_matrix
 from edge.src.publisher import CloudEventPublisher
 from edge.src.reid import CrossingReIDMatcher
 from edge.src.tracker import IndependentCameraTracker
@@ -164,7 +165,7 @@ class EdgePipelineProcessor:
         if not crossings and self.publisher.queue.pending_count() > 0:
             self.publisher.flush_pending()
 
-        self._maybe_push_live_preview(cam_id, frame_bgr, tracked, w, h)
+        self._maybe_push_live_preview(cam_id, frame_bgr, tracked, batch, w, h)
         return emitted
 
     def _maybe_push_live_preview(
@@ -172,6 +173,7 @@ class EdgePipelineProcessor:
         cam_id: str,
         frame_bgr: np.ndarray,
         tracked: list,
+        batch: DetectionBatch,
         frame_w: int,
         frame_h: int,
     ) -> None:
@@ -186,11 +188,26 @@ class EdgePipelineProcessor:
             from edge.src.vision_utils import annotate_monitor_frame
 
             boxes_labels = []
+            tracked_boxes = []
             for obj in tracked:
                 key = (cam_id, obj.track_id)
                 pid_tuple = self.reid._track_to_person.get(key)
-                label = f"S-{pid_tuple[0]}" if pid_tuple else f"T-{obj.track_id}"
-                boxes_labels.append((tuple(obj.box_xyxy.tolist()), label))
+                label = f"S-{pid_tuple[0]}" if pid_tuple else f"Person {obj.track_id}"
+                box_tuple = tuple(obj.box_xyxy.tolist())
+                boxes_labels.append((box_tuple, label))
+                tracked_boxes.append(obj.box_xyxy)
+
+            # Ensure every detected person is always shown even before tracker confirmation
+            if len(batch) > 0:
+                if tracked_boxes:
+                    ious = compute_iou_matrix(batch.boxes_xyxy, np.asarray(tracked_boxes, dtype=np.float32))
+                    max_ious = ious.max(axis=1)
+                else:
+                    max_ious = np.zeros((len(batch),), dtype=np.float32)
+                for idx in range(len(batch)):
+                    if float(max_ious[idx]) < 0.30:
+                        conf = float(batch.scores[idx])
+                        boxes_labels.append((tuple(batch.boxes_xyxy[idx].tolist()), f"Person {conf:.0%}"))
 
             annotated = annotate_monitor_frame(
                 frame_bgr,
@@ -373,6 +390,7 @@ def run_edge_service(
     api_url: Optional[str] = None,
     api_key: Optional[str] = None,
     onnx_path: Optional[str] = None,
+    yolo_weights: Optional[str] = None,
     test_only: bool = False,
     hog_test: bool = False,
     all_people: bool = False,
@@ -404,9 +422,12 @@ def run_edge_service(
     logger.info("Cam 1 source: %s | Cam 2 source: %s", cfg.cameras["cam_1"].source, cfg.cameras["cam_2"].source)
     logger.info("Cloud transport: %s (%s)", cfg.cloud.transport, cfg.cloud.api_endpoint)
 
-    if hog_test:
+    if yolo_weights:
+        logger.info("Using YOLO person detector: %s", yolo_weights)
+        detector: PersonDetectorBackend = YoloPersonDetector(cfg.vexdet, weights_path=yolo_weights)
+    elif hog_test:
         logger.info("Using OpenCV HOG person detector (--hog-test mode)")
-        detector: PersonDetectorBackend = OpenCVHogPersonDetector(cfg.vexdet)
+        detector = OpenCVHogPersonDetector(cfg.vexdet)
     else:
         logger.info("Starting WorkZone Edge with VEXDET ONNX: %s", cfg.vexdet.onnx_path)
         detector = VexdetOnnxDetector(cfg.vexdet)
@@ -425,6 +446,7 @@ if __name__ == "__main__":
     parser.add_argument("--api-url", default=None, help="Backend base URL (e.g. https://43-204-146-167.sslip.io)")
     parser.add_argument("--api-key", default=None, help="EDGE_INGEST_API_KEY value")
     parser.add_argument("--onnx", default=None, help="Path to exported VEXDET ONNX model")
+    parser.add_argument("--yolo-weights", default=None, help="Path to YOLO .pt/.onnx weights (e.g. models/yolov8n.pt)")
     parser.add_argument("--test-cameras", action="store_true", help="Test camera connection + frame push and exit")
     parser.add_argument("--hog-test", action="store_true", help="Use built-in OpenCV HOG person detector for testing without ONNX")
     parser.add_argument("--all-people", action="store_true", help="Track all detected people instead of strict 2-student mode")
@@ -437,6 +459,7 @@ if __name__ == "__main__":
         api_url=args.api_url,
         api_key=args.api_key,
         onnx_path=args.onnx,
+        yolo_weights=args.yolo_weights,
         test_only=args.test_cameras,
         hog_test=args.hog_test,
         all_people=args.all_people,
