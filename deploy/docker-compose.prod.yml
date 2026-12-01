@@ -108,7 +108,7 @@ services:
       frontend:
         condition: service_started
     environment:
-      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN:?NGROK_AUTHTOKEN must be set in .env}
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN:-}
     volumes:
       - /opt/workzone-vision/ngrok.yml:/etc/ngrok.yml:ro
     command:
