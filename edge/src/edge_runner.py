@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import http.client
 import logging
 from pathlib import Path
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 import uuid
 import cv2
 import numpy as np
@@ -21,6 +24,86 @@ from edge.src.tracker import IndependentCameraTracker
 from edge.src.tripwire import BidirectionalLineZone, CrossingEvent
 
 logger = logging.getLogger("workzone.edge")
+
+
+class _AsyncFramePreviewPusher:
+    """Non-blocking latest-frame HTTPS/HTTP Keep-Alive uploader for live dashboard previews."""
+
+    def __init__(self, api_endpoint: str, api_key: str) -> None:
+        parsed = urlparse(api_endpoint.rstrip("/"))
+        self._scheme = parsed.scheme.lower()
+        self._host = parsed.hostname or "localhost"
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        self._base_path = parsed.path.rstrip("/")
+        self._api_key = api_key
+        self._conn: Optional[http.client.HTTPConnection] = None
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._pending: Dict[str, bytes] = {}
+        self._stopped = False
+        self._thread = threading.Thread(target=self._run, name="preview-pusher", daemon=True)
+        self._thread.start()
+
+    def submit(self, cam_id: str, jpeg_bytes: bytes) -> None:
+        with self._lock:
+            self._pending[cam_id] = jpeg_bytes
+        self._event.set()
+
+    def stop(self) -> None:
+        self._stopped = True
+        self._event.set()
+
+    def _get_conn(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            if self._scheme == "https":
+                self._conn = http.client.HTTPSConnection(self._host, self._port, timeout=3.0)
+            else:
+                self._conn = http.client.HTTPConnection(self._host, self._port, timeout=3.0)
+        return self._conn
+
+    def _reset_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def _post_one(self, cam_id: str, jpeg_bytes: bytes) -> None:
+        path = f"{self._base_path}/ingest/frame/{cam_id}"
+        headers = {
+            "Content-Type": "image/jpeg",
+            "X-Edge-Api-Key": self._api_key,
+            "Connection": "keep-alive",
+            "ngrok-skip-browser-warning": "true",
+        }
+        for attempt in range(2):
+            try:
+                conn = self._get_conn()
+                conn.request("POST", path, body=jpeg_bytes, headers=headers)
+                resp = conn.getresponse()
+                resp.read()  # Drain body so keep-alive socket stays reusable
+                return
+            except Exception as exc:
+                self._reset_conn()
+                if attempt == 1:
+                    logger.debug("[%s] Preview frame push error: %s", cam_id, exc)
+
+    def _run(self) -> None:
+        while not self._stopped:
+            self._event.wait(timeout=0.5)
+            self._event.clear()
+            while not self._stopped:
+                batch: List[Tuple[str, bytes]] = []
+                with self._lock:
+                    if self._pending:
+                        batch = list(self._pending.items())
+                        self._pending.clear()
+                if not batch:
+                    break
+                for cam_id, jpeg_bytes in batch:
+                    self._post_one(cam_id, jpeg_bytes)
+        self._reset_conn()
 
 
 class EdgePipelineProcessor:
@@ -53,6 +136,12 @@ class EdgePipelineProcessor:
         self.snapshots_dir.mkdir(parents=True, exist_ok=True)
         self.emitted_events: List[Dict[str, Any]] = []
         self._last_preview_push: Dict[str, float] = {}
+        self._preview_pusher: Optional[_AsyncFramePreviewPusher] = None
+        if config.cloud.transport.lower() == "https" and config.cloud.api_endpoint:
+            self._preview_pusher = _AsyncFramePreviewPusher(
+                config.cloud.api_endpoint,
+                config.cloud.api_key,
+            )
 
     def process_frame(self, packet: FramePacket, iso_timestamp_override: Optional[str] = None) -> List[Dict[str, Any]]:
         """Process one camera frame packet; returns any emitted crossing payloads."""
@@ -87,14 +176,13 @@ class EdgePipelineProcessor:
         frame_h: int,
     ) -> None:
         """Best-effort push of annotated live frame to EC2 backend MJPEG hub when transport=https."""
-        if self.config.cloud.transport.lower() != "https" or not self.config.cloud.api_endpoint:
+        if self._preview_pusher is None:
             return
         now = time.time()
-        if (now - self._last_preview_push.get(cam_id, 0.0)) < 0.12:
+        if (now - self._last_preview_push.get(cam_id, 0.0)) < 0.06:
             return
         self._last_preview_push[cam_id] = now
         try:
-            import urllib.request
             from edge.src.vision_utils import annotate_monitor_frame
 
             boxes_labels = []
@@ -121,22 +209,11 @@ class EdgePipelineProcessor:
                 tripwire_segment=tripwire_seg,
                 tripwire_label="tripwire" if tripwire_seg else "",
             )
-            ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-            if not ok:
-                return
-            url = f"{self.config.cloud.api_endpoint.rstrip('/')}/ingest/frame/{cam_id}"
-            req = urllib.request.Request(
-                url,
-                data=buf.tobytes(),
-                headers={
-                    "Content-Type": "image/jpeg",
-                    "X-Edge-Api-Key": self.config.cloud.api_key,
-                },
-                method="POST",
-            )
-            urllib.request.urlopen(req, timeout=2.0).close()
+            ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if ok:
+                self._preview_pusher.submit(cam_id, buf.tobytes())
         except Exception as exc:
-            logger.debug("[%s] Preview frame push error: %s", cam_id, exc)
+            logger.debug("[%s] Preview frame encode error: %s", cam_id, exc)
 
     def _handle_crossing(
         self,
@@ -255,6 +332,8 @@ class EdgePipelineProcessor:
         finally:
             for _, stream in streams:
                 stream.stop()
+            if self._preview_pusher is not None:
+                self._preview_pusher.stop()
             self.publisher.flush_pending()
 
 

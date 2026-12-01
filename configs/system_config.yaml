@@ -22,7 +22,7 @@ cameras:
     name: "Room 1 - Main Entry/Exit"
     room: "IN_ROOM_1"
     source: "data/raw_videos/cam1.mp4"
-    target_fps: 8.0
+    target_fps: 15.0
     tripwire:
       # Main Entry/Exit doorway line inside Camera 1 view (pixel coords at 640x480 reference or normalized 0..1)
       normalized: true
@@ -38,7 +38,7 @@ cameras:
     name: "Room 2 - Connecting Door"
     room: "IN_ROOM_2"
     source: "data/raw_videos/cam2.mp4"
-    target_fps: 8.0
+    target_fps: 15.0
     tripwire:
       # Connecting Door line mounted inside Room 2 facing Room 2
       normalized: true

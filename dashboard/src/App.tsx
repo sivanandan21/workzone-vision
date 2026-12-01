@@ -173,7 +173,7 @@ export function App() {
                 <img
                   src={cam1Src}
                   alt="Camera 1 (Room 1 Main Entry/Exit)"
-                  className="h-full w-full object-cover"
+                  className="h-full w-full object-contain"
                 />
               </div>
             </div>
@@ -190,7 +190,7 @@ export function App() {
                 <img
                   src={cam2Src}
                   alt="Camera 2 (Room 2 Connecting Door)"
-                  className="h-full w-full object-cover"
+                  className="h-full w-full object-contain"
                 />
               </div>
             </div>

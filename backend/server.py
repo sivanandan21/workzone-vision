@@ -132,7 +132,7 @@ def get_camera_snapshot(camera_id: str) -> Response:
 @app.get("/api/streams/{camera_id}/mjpeg")
 def stream_camera_mjpeg(camera_id: str) -> StreamingResponse:
     return StreamingResponse(
-        stream_hub.mjpeg_generator(camera_id, fps=8.0),
+        stream_hub.mjpeg_generator(camera_id, fps=15.0),
         media_type="multipart/x-mixed-replace; boundary=frame",
         headers={"Cache-Control": "no-store"},
     )

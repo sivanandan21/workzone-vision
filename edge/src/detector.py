@@ -67,9 +67,9 @@ class OpenCVHogPersonDetector:
         h, w = frame_bgr.shape[:2]
         scale = 1.0
         proc = frame_bgr
-        if w > 640:
-            scale = 640.0 / float(w)
-            proc = cv2.resize(frame_bgr, (640, max(1, int(round(h * scale)))))
+        if w > 480:
+            scale = 480.0 / float(w)
+            proc = cv2.resize(frame_bgr, (480, max(1, int(round(h * scale)))))
         if self.config.enable_clahe:
             proc = enhance_cctv_frame(proc, self.config.clahe_clip_limit, self.config.clahe_tile_grid)
 
@@ -77,7 +77,7 @@ class OpenCVHogPersonDetector:
             proc,
             winStride=(8, 8),
             padding=(8, 8),
-            scale=1.05,
+            scale=1.08,
         )
         if len(rects) == 0:
             return DetectionBatch(
