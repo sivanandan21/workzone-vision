@@ -171,6 +171,12 @@ class MockLocalStateStore(StateRepository):
             return None
         return MovementLogRecord(**json.loads(row[0]))
 
+    def clear_all(self) -> None:
+        self._conn.execute("DELETE FROM movement_logs")
+        self._conn.execute("DELETE FROM active_person_state")
+        self._conn.execute("DELETE FROM processed_events")
+        self._conn.commit()
+
     def ingest_edge_event(
         self,
         payload: Dict[str, Any],

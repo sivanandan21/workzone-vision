@@ -1,0 +1,57 @@
+# WorkZone Vision — Live CAM 4 Workstation Room Configuration (192.168.1.33)
+
+vexdet:
+  onnx_path: "models/vexdet.onnx"
+  model_name: "RFDETRNano"
+  target_classes:
+    - "person"
+  confidence_threshold: 0.25
+  dedup_iou_threshold: 0.50
+  blur_threshold: 100.0
+  enable_clahe: true
+  clahe_clip_limit: 2.0
+  clahe_tile_grid: [8, 8]
+  input_size: [560, 560]
+
+cameras:
+  cam_1:
+    id: "cam_1"
+    name: "Room 1 - Main Entry/Exit (CAM 4)"
+    room: "IN_ROOM_1"
+    source: "rtsp://admin:PASSWORD@192.168.1.33:554/mode=real&idc=4&ids=1"
+    target_fps: 15.0
+    tripwire:
+      # Bottom-left entry aisle away from seated workstations so seated students don't trigger false exits
+      normalized: true
+      p1: [0.05, 0.78]
+      p2: [0.45, 0.78]
+      inward_normal: [0.0, -1.0]
+      debounce_seconds: 15.0
+      deadband_ratio: 0.05
+
+  cam_2:
+    id: "cam_2"
+    name: "Room 2 - Connecting Door"
+    room: "IN_ROOM_2"
+    source: "none"
+    target_fps: 15.0
+    tripwire:
+      normalized: true
+      p1: [0.20, 0.45]
+      p2: [0.80, 0.45]
+      inward_normal: [0.0, 1.0]
+      debounce_seconds: 15.0
+      deadband_ratio: 0.05
+
+reid:
+  strict_target_mode: false
+  allow_unknown_fallback: true
+  appearance_match_threshold: 0.62
+  cross_camera_window_seconds: 15
+
+cloud:
+  transport: "https"
+  api_endpoint: "https://43-204-146-167.sslip.io"
+  away_alert_threshold_seconds: 900
+  offline_db_path: "edge/data/outbox.db"
+  snapshots_dir: "edge/data/snapshots"

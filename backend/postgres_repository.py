@@ -312,6 +312,14 @@ class PostgresStateRepository(StateRepository):
             return None
         return _row_to_movement_log(row)
 
+    def clear_all(self) -> None:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM movement_logs")
+                cur.execute("DELETE FROM active_person_state")
+                cur.execute("DELETE FROM processed_edge_events")
+            conn.commit()
+
 
 def _row_to_person_state(row: tuple) -> ActivePersonStateRecord:
     return ActivePersonStateRecord(

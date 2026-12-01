@@ -129,7 +129,7 @@ class OpenCVHogPersonDetector:
 class YoloPersonDetector:
     """Fast deep-learning person detector using Ultralytics YOLO weights for accurate CCTV/seated detection."""
 
-    def __init__(self, config: VexdetEdgeConfig, weights_path: str = "models/yolov8n.pt", conf_thresh: float = 0.15) -> None:
+    def __init__(self, config: VexdetEdgeConfig, weights_path: str = "models/yolo11m.pt", conf_thresh: float = 0.15) -> None:
         from ultralytics import YOLO
 
         self.config = config
@@ -142,7 +142,7 @@ class YoloPersonDetector:
         if self.config.enable_clahe:
             proc = enhance_cctv_frame(proc, self.config.clahe_clip_limit, self.config.clahe_tile_grid)
 
-        res = self._model.predict(proc, classes=[0], conf=self.conf_thresh, imgsz=640, verbose=False)[0]
+        res = self._model.predict(proc, classes=[0], conf=self.conf_thresh, iou=0.45, imgsz=640, verbose=False)[0]
         if res.boxes is None or len(res.boxes) == 0:
             return DetectionBatch(
                 boxes_xyxy=np.empty((0, 4), dtype=np.float32),

@@ -196,6 +196,15 @@ async def ingest_crossing(request: Request) -> Dict[str, Any]:
     )
 
 
+@app.post("/api/logs/clear")
+def clear_all_logs(request: Request) -> Dict[str, str]:
+    _check_edge_key(request)
+    repo = get_repo()
+    if hasattr(repo, "clear_all"):
+        repo.clear_all()
+    return {"status": "cleared"}
+
+
 @app.post("/api/simulator/run-demo")
 def run_demo_scenario() -> Dict[str, Any]:
     """Run synthetic 2-camera nested-zone scenario directly into PostgreSQL for quick live demo."""

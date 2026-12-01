@@ -138,6 +138,8 @@ class EdgePipelineProcessor:
         self.emitted_events: List[Dict[str, Any]] = []
         self._last_preview_push: Dict[str, float] = {}
         self._held_boxes: Dict[str, List[Tuple[np.ndarray, str, float]]] = {}
+        self._overlay_lock = threading.Lock()
+        self._latest_boxes_labels: Dict[str, List[Tuple[Tuple[float, ...], str]]] = {}
         self._preview_pusher: Optional[_AsyncFramePreviewPusher] = None
         if config.cloud.transport.lower() == "https" and config.cloud.api_endpoint:
             self._preview_pusher = _AsyncFramePreviewPusher(
@@ -145,8 +147,63 @@ class EdgePipelineProcessor:
                 config.cloud.api_key,
             )
 
-    def process_frame(self, packet: FramePacket, iso_timestamp_override: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Process one camera frame packet; returns any emitted crossing payloads."""
+    def _compute_overlay_boxes(
+        self,
+        cam_id: str,
+        tracked: list,
+        batch: DetectionBatch,
+    ) -> List[Tuple[Tuple[float, ...], str]]:
+        """Build per-frame green bounding boxes with 1.5s per-person spatial holdover."""
+        fresh_boxes: List[Tuple[np.ndarray, str]] = []
+        tracked_arr_list = []
+        for obj in tracked:
+            key = (cam_id, obj.track_id)
+            pid_tuple = self.reid._track_to_person.get(key)
+            label = f"S-{pid_tuple[0]}" if pid_tuple else f"Person {obj.track_id}"
+            arr = np.asarray(obj.box_xyxy, dtype=np.float32)
+            fresh_boxes.append((arr, label))
+            tracked_arr_list.append(arr)
+
+        if len(batch) > 0:
+            if tracked_arr_list:
+                ious = compute_iou_matrix(batch.boxes_xyxy, np.asarray(tracked_arr_list, dtype=np.float32))
+                max_ious = ious.max(axis=1)
+            else:
+                max_ious = np.zeros((len(batch),), dtype=np.float32)
+            for idx in range(len(batch)):
+                if float(max_ious[idx]) < 0.30:
+                    conf = float(batch.scores[idx])
+                    fresh_boxes.append((np.asarray(batch.boxes_xyxy[idx], dtype=np.float32), f"Person {conf:.0%}"))
+
+        now_hold = time.time()
+        next_held: List[Tuple[np.ndarray, str, float]] = [
+            (arr, lbl, now_hold) for arr, lbl in fresh_boxes
+        ]
+        prev_held = [
+            (hb, hlbl, hts)
+            for hb, hlbl, hts in self._held_boxes.get(cam_id, [])
+            if (now_hold - hts) <= 1.5
+        ]
+        if prev_held:
+            if fresh_boxes:
+                prev_mat = np.asarray([hb for hb, _, _ in prev_held], dtype=np.float32)
+                fresh_mat = np.asarray([fb for fb, _ in fresh_boxes], dtype=np.float32)
+                max_overlap = compute_iou_matrix(prev_mat, fresh_mat).max(axis=1)
+            else:
+                max_overlap = np.zeros((len(prev_held),), dtype=np.float32)
+            for i, (hb, hlbl, hts) in enumerate(prev_held):
+                if float(max_overlap[i]) < 0.25:
+                    next_held.append((hb, hlbl, hts))
+
+        self._held_boxes[cam_id] = next_held
+        return [(tuple(arr.tolist()), lbl) for arr, lbl, _ in next_held]
+
+    def _run_inference_step(
+        self,
+        packet: FramePacket,
+        iso_timestamp_override: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Tuple[Tuple[float, ...], str]]]:
+        """Run detection, ByteTrack, tripwire crossings, and update overlay cache."""
         cam_id = packet.camera_id
         frame_bgr = packet.frame_bgr
         h, w = frame_bgr.shape[:2]
@@ -162,23 +219,30 @@ class EdgePipelineProcessor:
                 emitted.append(payload)
                 self.emitted_events.append(payload)
 
-        # Periodically retry any buffered offline events
         if not crossings and self.publisher.queue.pending_count() > 0:
             self.publisher.flush_pending()
 
-        self._maybe_push_live_preview(cam_id, frame_bgr, tracked, batch, w, h)
+        boxes_labels = self._compute_overlay_boxes(cam_id, tracked, batch)
+        with self._overlay_lock:
+            self._latest_boxes_labels[cam_id] = boxes_labels
+        return emitted, boxes_labels
+
+    def process_frame(self, packet: FramePacket, iso_timestamp_override: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Process one camera frame packet synchronously; returns any emitted crossing payloads."""
+        emitted, boxes_labels = self._run_inference_step(packet, iso_timestamp_override)
+        h, w = packet.frame_bgr.shape[:2]
+        self._push_preview_frame(packet.camera_id, packet.frame_bgr, boxes_labels, w, h)
         return emitted
 
-    def _maybe_push_live_preview(
+    def _push_preview_frame(
         self,
         cam_id: str,
         frame_bgr: np.ndarray,
-        tracked: list,
-        batch: DetectionBatch,
+        boxes_labels: List[Tuple[Tuple[float, ...], str]],
         frame_w: int,
         frame_h: int,
     ) -> None:
-        """Best-effort push of annotated live frame to EC2 backend MJPEG hub when transport=https."""
+        """Best-effort push of annotated live frame to EC2 backend MJPEG hub."""
         if self._preview_pusher is None:
             return
         now = time.time()
@@ -187,42 +251,6 @@ class EdgePipelineProcessor:
         self._last_preview_push[cam_id] = now
         try:
             from edge.src.vision_utils import annotate_monitor_frame
-
-            boxes_labels = []
-            tracked_boxes = []
-            for obj in tracked:
-                key = (cam_id, obj.track_id)
-                pid_tuple = self.reid._track_to_person.get(key)
-                label = f"S-{pid_tuple[0]}" if pid_tuple else f"Person {obj.track_id}"
-                box_tuple = tuple(obj.box_xyxy.tolist())
-                boxes_labels.append((box_tuple, label))
-                tracked_boxes.append(obj.box_xyxy)
-
-            # Ensure every detected person is always shown even before tracker confirmation
-            if len(batch) > 0:
-                if tracked_boxes:
-                    ious = compute_iou_matrix(batch.boxes_xyxy, np.asarray(tracked_boxes, dtype=np.float32))
-                    max_ious = ious.max(axis=1)
-                else:
-                    max_ious = np.zeros((len(batch),), dtype=np.float32)
-                for idx in range(len(batch)):
-                    if float(max_ious[idx]) < 0.30:
-                        conf = float(batch.scores[idx])
-                        boxes_labels.append((tuple(batch.boxes_xyxy[idx].tolist()), f"Person {conf:.0%}"))
-
-            # Anti-flicker holdover (up to 1.0s) so seated/partially occluded people stay boxed continuously
-            now_hold = time.time()
-            if boxes_labels:
-                self._held_boxes[cam_id] = [(np.asarray(b, dtype=np.float32), lbl, now_hold) for b, lbl in boxes_labels]
-            else:
-                fresh_held = [
-                    (hb, hlbl, hts)
-                    for hb, hlbl, hts in self._held_boxes.get(cam_id, [])
-                    if (now_hold - hts) <= 1.0
-                ]
-                self._held_boxes[cam_id] = fresh_held
-                for hb, hlbl, _ in fresh_held:
-                    boxes_labels.append((tuple(hb.tolist()), hlbl))
 
             annotated = annotate_monitor_frame(
                 frame_bgr,
@@ -237,7 +265,7 @@ class EdgePipelineProcessor:
                     (640, max(1, int(round(frame_h * scale)))),
                     interpolation=cv2.INTER_AREA,
                 )
-            ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
+            ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
             if ok:
                 self._preview_pusher.submit(cam_id, buf.tobytes())
         except Exception as exc:
@@ -325,18 +353,39 @@ class EdgePipelineProcessor:
         return list(self.emitted_events)
 
     def run_live_rtsp(self, stop_after_seconds: Optional[float] = None) -> None:
-        """Run multi-threaded RTSP latest-frame processing loop for cam_1 and optional cam_2."""
+        """Run decoupled AI detection thread + smooth 15 FPS RTSP live preview loop."""
         cam1_cfg = self.config.cameras["cam_1"]
         cam2_cfg = self.config.cameras["cam_2"]
         streams = [("cam_1", LatestFrameStream("cam_1", cam1_cfg.source).start())]
         if cam2_cfg.source and cam2_cfg.source.strip().lower() != "none":
             streams.append(("cam_2", LatestFrameStream("cam_2", cam2_cfg.source).start()))
 
-        seq_seen = {"cam_1": -1, "cam_2": -1}
-        last_proc = {"cam_1": 0.0, "cam_2": 0.0}
+        ai_stopped = threading.Event()
+        ai_seq_seen = {"cam_1": -1, "cam_2": -1}
+
+        def _ai_loop() -> None:
+            while not ai_stopped.is_set():
+                did_work = False
+                for cid, stream in streams:
+                    pkt = stream.read_latest(ai_seq_seen[cid])
+                    if pkt is not None:
+                        ai_seq_seen[cid] = pkt.frame_seq
+                        try:
+                            self._run_inference_step(pkt)
+                        except Exception:
+                            logger.exception("[%s] Inference error (continuing)", cid)
+                        did_work = True
+                if not did_work:
+                    time.sleep(0.01)
+
+        ai_thread = threading.Thread(target=_ai_loop, name="workzone-ai-worker", daemon=True)
+        ai_thread.start()
+
+        preview_seq_seen = {"cam_1": -1, "cam_2": -1}
+        last_push = {"cam_1": 0.0, "cam_2": 0.0}
         min_interval = {
-            "cam_1": 1.0 / max(cam1_cfg.target_fps, 0.5),
-            "cam_2": 1.0 / max(cam2_cfg.target_fps, 0.5),
+            "cam_1": 1.0 / max(cam1_cfg.target_fps, 1.0),
+            "cam_2": 1.0 / max(cam2_cfg.target_fps, 1.0),
         }
         t_start = time.time()
 
@@ -347,20 +396,22 @@ class EdgePipelineProcessor:
                 progressed = False
                 now = time.time()
                 for cid, stream in streams:
-                    if (now - last_proc[cid]) < min_interval[cid]:
+                    if (now - last_push[cid]) < min_interval[cid]:
                         continue
-                    pkt = stream.read_latest(seq_seen[cid])
+                    pkt = stream.read_latest(preview_seq_seen[cid])
                     if pkt is not None:
-                        seq_seen[cid] = pkt.frame_seq
-                        last_proc[cid] = now
-                        try:
-                            self.process_frame(pkt)
-                        except Exception:
-                            logger.exception("[%s] Frame processing error (continuing)", cid)
+                        preview_seq_seen[cid] = pkt.frame_seq
+                        last_push[cid] = now
+                        with self._overlay_lock:
+                            boxes = list(self._latest_boxes_labels.get(cid, []))
+                        h, w = pkt.frame_bgr.shape[:2]
+                        self._push_preview_frame(cid, pkt.frame_bgr, boxes, w, h)
                         progressed = True
                 if not progressed:
-                    time.sleep(0.015)
+                    time.sleep(0.01)
         finally:
+            ai_stopped.set()
+            ai_thread.join(timeout=2.0)
             for _, stream in streams:
                 stream.stop()
             if self._preview_pusher is not None:
