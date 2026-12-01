@@ -10,6 +10,16 @@ if [ ! -f "$ENV_FILE" ]; then
     exit 1
 fi
 
+WORKZONE_DOMAIN_VAL=$(grep -E '^WORKZONE_DOMAIN=' "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d '\r' || true)
+if [ -z "$WORKZONE_DOMAIN_VAL" ]; then
+    PUBLIC_IP=$(curl -fsS --max-time 3 http://checkip.amazonaws.com 2>/dev/null || echo "43.204.146.167")
+    WORKZONE_DOMAIN_VAL="$(printf '%s' "$PUBLIC_IP" | tr '.' '-').sslip.io"
+    if [ -w "$ENV_FILE" ]; then
+        printf '\nWORKZONE_DOMAIN=%s\n' "$WORKZONE_DOMAIN_VAL" >> "$ENV_FILE"
+    fi
+fi
+export WORKZONE_DOMAIN="$WORKZONE_DOMAIN_VAL"
+
 NGROK_TOKEN=$(grep -E '^NGROK_AUTHTOKEN=' "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d '\r' || true)
 NGROK_DOMAIN_VAL=$(grep -E '^NGROK_DOMAIN=' "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d '\r' | sed -E 's|^https?://||; s|/.*$||; s/[[:space:]]//g' || true)
 
@@ -46,6 +56,7 @@ for i in $(seq 1 30); do
         echo "Health check PASSED:"
         curl -fsS http://127.0.0.1/api/health
         echo ""
+        echo "Dashboard HTTPS URL  : https://${WORKZONE_DOMAIN}/"
         if [ -n "$NGROK_TOKEN" ]; then
             NGROK_URL=$(curl -fsS http://127.0.0.1:4040/api/tunnels 2>/dev/null | grep -oE '"public_url":"https://[^"]+"' | head -n 1 | cut -d'"' -f4 || true)
             if [ -n "$NGROK_URL" ]; then

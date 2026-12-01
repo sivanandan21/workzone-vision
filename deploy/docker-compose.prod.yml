@@ -54,8 +54,26 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    expose:
+      - "80"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: workzone-caddy
+    restart: unless-stopped
+    depends_on:
+      frontend:
+        condition: service_started
+    environment:
+      WORKZONE_DOMAIN: ${WORKZONE_DOMAIN:-43-204-146-167.sslip.io}
     ports:
       - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - workzone_caddy_data:/data
+      - workzone_caddy_config:/config
 
   edge:
     build:
@@ -108,3 +126,7 @@ volumes:
     name: workzone_snapshots
   workzone_edge_outbox:
     name: workzone_edge_outbox
+  workzone_caddy_data:
+    name: workzone_caddy_data
+  workzone_caddy_config:
+    name: workzone_caddy_config

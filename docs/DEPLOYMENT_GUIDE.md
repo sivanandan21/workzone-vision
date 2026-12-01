@@ -5,7 +5,8 @@
 ### A. Open AWS EC2 Security Group Inbound Ports
 In AWS EC2 Console -> Instance `i-02fe491ebfcb12813` -> **Security** -> **Security groups** -> **Edit inbound rules**:
 - `TCP 22` (SSH) -> Your IP (for MobaXterm)
-- `TCP 80` (HTTP) -> `0.0.0.0/0` (WorkZone Dashboard & `/api/`)
+- `TCP 80` (HTTP) -> `0.0.0.0/0` (ACME HTTPS verification & HTTP->HTTPS redirect)
+- `TCP 443` (HTTPS) -> `0.0.0.0/0` (WorkZone Dashboard & `/api/` over TLS)
 - `TCP 8080` (Custom TCP) -> `0.0.0.0/0` or GitHub Webhook IPs + your IP (Jenkins UI & `/github-webhook/`)
 - *(Keep PostgreSQL port `5432` internal to Docker — do NOT expose it publicly.)*
 
@@ -32,7 +33,16 @@ Open `http://43.204.146.167/` in Chrome and click **Run Demo** to populate Room 
 
 ---
 
-## 2. Enable HTTPS with a Free Static Domain via ngrok
+## 2. Automatic HTTPS with Free `sslip.io` Domain (Caddy + Let's Encrypt)
+
+The production stack includes **Caddy (`caddy:2-alpine`)** in [docker-compose.prod.yml](file:///d:/project/Production%20Level%20Proj/deploy/docker-compose.prod.yml), which automatically provisions and renews a free HTTPS certificate for your EC2 instance's `sslip.io` domain (`43-204-146-167.sslip.io`):
+
+1. Ensure **TCP 80** and **TCP 443** are open in your AWS EC2 Security Group.
+2. Deploy via `bash deploy/scripts/deploy-ec2.sh` (or push to `main` via Jenkins). `WORKZONE_DOMAIN` is automatically set to `43-204-146-167.sslip.io` if not already in `/opt/workzone-vision/.env`.
+3. Open **`https://43-204-146-167.sslip.io/`** in Chrome — no account, no token, and no warning page required.
+
+*(Optional fallback if port 443 cannot be opened:)*
+## 2b. Optional HTTPS via ngrok
 
 ngrok terminates TLS/HTTPS at its edge and gives every free account **1 free static domain** (`*.ngrok-free.app` or `*.ngrok-free.dev`) with no Certbot/DNS setup required:
 

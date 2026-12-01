@@ -61,6 +61,7 @@ VITE_AUTH_MODE=local_mock
 CORS_ORIGINS=*
 CAM_1_SOURCE=rtsp://admin:password@192.168.1.101:554/stream1
 CAM_2_SOURCE=rtsp://admin:password@192.168.1.102:554/stream1
+WORKZONE_DOMAIN=
 NGROK_AUTHTOKEN=
 NGROK_DOMAIN=
 EOF
@@ -109,13 +110,18 @@ fi
 sudo systemctl enable jenkins
 
 PUBLIC_IP=$(curl -s --max-time 3 http://checkip.amazonaws.com || echo "43.204.146.167")
+SSLIP_DOMAIN="$(printf '%s' "$PUBLIC_IP" | tr '.' '-').sslip.io"
+if grep -qE '^WORKZONE_DOMAIN=$' /opt/workzone-vision/.env 2>/dev/null; then
+    sudo sed -i "s|^WORKZONE_DOMAIN=.*|WORKZONE_DOMAIN=${SSLIP_DOMAIN}|" /opt/workzone-vision/.env
+fi
 
 echo ""
 echo "================================================================"
 echo "Bootstrap Complete!"
-echo "Dashboard URL        : http://${PUBLIC_IP}/"
+echo "Dashboard HTTPS URL  : https://${SSLIP_DOMAIN}/"
+echo "Dashboard HTTP URL   : http://${PUBLIC_IP}/"
 echo "Jenkins URL          : http://${PUBLIC_IP}:8080/"
 echo "GitHub Webhook URL   : http://${PUBLIC_IP}:8080/github-webhook/"
 echo "Jenkins Initial Pass : $(sudo cat /var/lib/jenkins/secrets/initialAdminPassword 2>/dev/null || echo 'Check /var/lib/jenkins/secrets/initialAdminPassword')"
 echo "================================================================"
-echo "Reminder: Open AWS EC2 Security Group TCP ports 22 (SSH), 80 (HTTP), and 8080 (Jenkins)."
+echo "Reminder: Open AWS EC2 Security Group TCP ports 22 (SSH), 80 (HTTP), 443 (HTTPS), and 8080 (Jenkins)."

@@ -1,0 +1,11 @@
+{$WORKZONE_DOMAIN:43-204-146-167.sslip.io} {
+    reverse_proxy frontend:80 {
+        flush_interval -1
+    }
+}
+
+:80 {
+    reverse_proxy frontend:80 {
+        flush_interval -1
+    }
+}
