@@ -81,6 +81,26 @@ services:
       - /opt/workzone-vision/models:/app/models:ro
       - /opt/workzone-vision/enrolled_students:/app/data/enrolled_students:ro
 
+  ngrok:
+    image: ngrok/ngrok:latest
+    container_name: workzone-ngrok
+    profiles: ["ngrok"]
+    restart: unless-stopped
+    depends_on:
+      frontend:
+        condition: service_started
+    environment:
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN:?NGROK_AUTHTOKEN must be set in .env}
+    volumes:
+      - /opt/workzone-vision/ngrok.yml:/etc/ngrok.yml:ro
+    command:
+      - "start"
+      - "workzone"
+      - "--config"
+      - "/etc/ngrok.yml"
+    ports:
+      - "127.0.0.1:4040:4040"
+
 volumes:
   workzone_pgdata:
     name: workzone_pgdata

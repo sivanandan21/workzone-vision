@@ -22,4 +22,4 @@ RUN mkdir -p /app/edge/data/snapshots /app/models
 ENV PYTHONPATH=/app:/app/aws/lambdas
 EXPOSE 8000
 
-CMD ["uvicorn", "backend.server:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "backend.server:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]

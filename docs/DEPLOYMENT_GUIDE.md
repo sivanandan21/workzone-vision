@@ -32,7 +32,24 @@ Open `http://43.204.146.167/` in Chrome and click **Run Demo** to populate Room 
 
 ---
 
-## 2. Jenkins + GitHub Webhook Automation
+## 2. Enable HTTPS with a Free Static Domain via ngrok
+
+ngrok terminates TLS/HTTPS at its edge and gives every free account **1 free static domain** (`*.ngrok-free.app` or `*.ngrok-free.dev`) with no Certbot/DNS setup required:
+
+1. Sign in at `https://dashboard.ngrok.com` (free tier).
+2. Copy your **Authtoken** from **Your Authtoken**.
+3. Claim your **free static domain** under **Cloud Edge -> Domains -> + Create Domain** (for example: `your-name.ngrok-free.app`).
+4. SSH into your EC2 instance (`43.204.146.167`) and run:
+   ```bash
+   cd ~/workzone-vision
+   git pull origin main
+   bash deploy/scripts/setup-ngrok.sh <YOUR_NGROK_AUTHTOKEN> <YOUR_FREE_DOMAIN>
+   ```
+5. Open `https://<YOUR_FREE_DOMAIN>/` in Chrome. Subsequent Jenkins auto-deploys automatically keep the `ngrok` container running.
+
+---
+
+## 3. Jenkins + GitHub Webhook Automation
 
 1. Open Jenkins at `http://43.204.146.167:8080/`, unlock with the initial admin password, and install suggested plugins + **GitHub Integration** (`github`).
 2. Create a **New Item** -> **Pipeline** named `workzone-vision`:
@@ -48,7 +65,7 @@ Open `http://43.204.146.167/` in Chrome and click **Run Demo** to populate Room 
 
 ---
 
-## 3. Enabling Live CCTV Cameras (`VEXDET ONNX`)
+## 4. Enabling Live CCTV Cameras (`VEXDET ONNX`)
 
 1. Export RF-DETR ONNX from `sivanandan21/VEXDET` (`vexdet export --checkpoint best.pt --model-name RFDETRNano`) and copy it onto EC2 at `/opt/workzone-vision/models/vexdet.onnx`.
 2. Update `CAM_1_SOURCE` and `CAM_2_SOURCE` in `/opt/workzone-vision/.env` with your RTSP URLs, and place Student 1 & Student 2 reference photos in `/opt/workzone-vision/enrolled_students/student_1/` and `student_2/`.
@@ -60,7 +77,7 @@ Open `http://43.204.146.167/` in Chrome and click **Run Demo** to populate Room 
 
 ---
 
-## 4. Optional AWS Serverless Deployment (`aws/template.yaml`)
+## 5. Optional AWS Serverless Deployment (`aws/template.yaml`)
 
 For deploying the Lambda + DynamoDB + S3 + SNS + Cognito backend instead of EC2 PostgreSQL, run:
 ```bash

@@ -61,6 +61,8 @@ VITE_AUTH_MODE=local_mock
 CORS_ORIGINS=*
 CAM_1_SOURCE=rtsp://admin:password@192.168.1.101:554/stream1
 CAM_2_SOURCE=rtsp://admin:password@192.168.1.102:554/stream1
+NGROK_AUTHTOKEN=
+NGROK_DOMAIN=
 EOF
     sudo chmod 640 /opt/workzone-vision/.env
     echo "Generated /opt/workzone-vision/.env with secure random credentials."

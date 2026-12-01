@@ -71,6 +71,7 @@ class CloudEventPublisher:
             headers={
                 "Content-Type": "application/json",
                 "X-Edge-Api-Key": self.config.api_key,
+                "ngrok-skip-browser-warning": "true",
             },
             method="POST",
         )
@@ -81,7 +82,10 @@ class CloudEventPublisher:
         put_req = urllib.request.Request(
             upload_url,
             data=image_bytes,
-            headers={"Content-Type": "image/jpeg"},
+            headers={
+                "Content-Type": "image/jpeg",
+                "ngrok-skip-browser-warning": "true",
+            },
             method="PUT",
         )
         with urllib.request.urlopen(put_req, timeout=15):
@@ -101,6 +105,7 @@ class CloudEventPublisher:
             headers={
                 "Content-Type": "application/json",
                 "X-Edge-Api-Key": self.config.api_key,
+                "ngrok-skip-browser-warning": "true",
             },
             method="POST",
         )
