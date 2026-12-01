@@ -54,6 +54,78 @@ class PersonDetectorBackend(Protocol):
         ...
 
 
+class OpenCVHogPersonDetector:
+    """Built-in OpenCV HOG person detector for quick live camera testing without ONNX weights."""
+
+    def __init__(self, config: VexdetEdgeConfig) -> None:
+        self.config = config
+        self._hog = cv2.HOGDescriptor()
+        self._hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+
+    def detect(self, frame_bgr: np.ndarray) -> DetectionBatch:
+        blur_score = compute_blur_score(frame_bgr)
+        h, w = frame_bgr.shape[:2]
+        scale = 1.0
+        proc = frame_bgr
+        if w > 640:
+            scale = 640.0 / float(w)
+            proc = cv2.resize(frame_bgr, (640, max(1, int(round(h * scale)))))
+        if self.config.enable_clahe:
+            proc = enhance_cctv_frame(proc, self.config.clahe_clip_limit, self.config.clahe_tile_grid)
+
+        rects, weights = self._hog.detectMultiScale(
+            proc,
+            winStride=(8, 8),
+            padding=(8, 8),
+            scale=1.05,
+        )
+        if len(rects) == 0:
+            return DetectionBatch(
+                boxes_xyxy=np.empty((0, 4), dtype=np.float32),
+                scores=np.empty((0,), dtype=np.float32),
+                class_ids=np.empty((0,), dtype=np.int32),
+                class_names=[],
+                blur_score=blur_score,
+            )
+
+        boxes = []
+        scores = []
+        for (x, y, bw, bh), wt in zip(rects, weights):
+            conf = float(min(0.99, max(0.0, 0.5 + 0.3 * float(wt))))
+            if conf < self.config.confidence_threshold:
+                continue
+            boxes.append([x / scale, y / scale, (x + bw) / scale, (y + bh) / scale])
+            scores.append(conf)
+
+        if not boxes:
+            return DetectionBatch(
+                boxes_xyxy=np.empty((0, 4), dtype=np.float32),
+                scores=np.empty((0,), dtype=np.float32),
+                class_ids=np.empty((0,), dtype=np.int32),
+                class_names=[],
+                blur_score=blur_score,
+            )
+
+        boxes_arr = np.asarray(boxes, dtype=np.float32)
+        scores_arr = np.asarray(scores, dtype=np.float32)
+        class_ids = np.ones((len(boxes_arr),), dtype=np.int32)
+        class_names = ["person"] * len(boxes_arr)
+        boxes_arr, scores_arr, class_ids, class_names = deduplicate_detections(
+            boxes_arr,
+            scores_arr,
+            class_ids,
+            class_names,
+            iou_threshold=self.config.dedup_iou_threshold,
+        )
+        return DetectionBatch(
+            boxes_xyxy=boxes_arr,
+            scores=scores_arr,
+            class_ids=class_ids,
+            class_names=class_names,
+            blur_score=blur_score,
+        )
+
+
 class VexdetOnnxDetector:
     """Lightweight ONNX Runtime detector following the VEXDET RF-DETR ONNX contract."""
 
