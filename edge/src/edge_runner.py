@@ -192,24 +192,20 @@ class EdgePipelineProcessor:
                 label = f"S-{pid_tuple[0]}" if pid_tuple else f"T-{obj.track_id}"
                 boxes_labels.append((tuple(obj.box_xyxy.tolist()), label))
 
-            tripwire_seg = None
-            tw_cfg = self.config.cameras[cam_id].tripwire
-            if cam_id == "cam_1":
-                if tw_cfg.normalized:
-                    p1 = (int(tw_cfg.p1[0] * frame_w), int(tw_cfg.p1[1] * frame_h))
-                    p2 = (int(tw_cfg.p2[0] * frame_w), int(tw_cfg.p2[1] * frame_h))
-                else:
-                    p1 = (int(tw_cfg.p1[0]), int(tw_cfg.p1[1]))
-                    p2 = (int(tw_cfg.p2[0]), int(tw_cfg.p2[1]))
-                tripwire_seg = (p1, p2)
-
             annotated = annotate_monitor_frame(
                 frame_bgr,
                 boxes_with_labels=boxes_labels,
-                tripwire_segment=tripwire_seg,
-                tripwire_label="tripwire" if tripwire_seg else "",
+                tripwire_segment=None,
+                tripwire_label="",
             )
-            ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if frame_w > 640:
+                scale = 640.0 / float(frame_w)
+                annotated = cv2.resize(
+                    annotated,
+                    (640, max(1, int(round(frame_h * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
             if ok:
                 self._preview_pusher.submit(cam_id, buf.tobytes())
         except Exception as exc:

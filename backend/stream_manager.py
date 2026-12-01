@@ -54,14 +54,16 @@ class LiveStreamHub:
 
     def __init__(self, stale_after_seconds: float = 5.0) -> None:
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._stale_after_seconds = stale_after_seconds
         self._frames: Dict[str, Tuple[bytes, float, int]] = {}
         self._standby_cache: Dict[str, bytes] = {}
 
     def push_jpeg(self, camera_id: str, jpeg_bytes: bytes) -> None:
-        with self._lock:
+        with self._cond:
             prev_seq = self._frames[camera_id][2] if camera_id in self._frames else 0
             self._frames[camera_id] = (jpeg_bytes, time.time(), prev_seq + 1)
+            self._cond.notify_all()
 
     def get_status(self) -> Dict[str, Dict[str, Any]]:
         now = time.time()
@@ -97,10 +99,29 @@ class LiveStreamHub:
             self._standby_cache[camera_id] = jpg
         return jpg
 
-    def mjpeg_generator(self, camera_id: str, fps: float = 8.0) -> Iterator[bytes]:
-        interval = 1.0 / max(fps, 1.0)
+    def mjpeg_generator(self, camera_id: str, fps: float = 15.0) -> Iterator[bytes]:
+        min_interval = 1.0 / max(fps, 1.0)
+        last_sent_seq = -1
+        last_sent_at = 0.0
         while True:
+            with self._cond:
+                entry = self._frames.get(camera_id)
+                cur_seq = entry[2] if entry is not None else 0
+                is_fresh = entry is not None and (time.time() - entry[1]) < self._stale_after_seconds
+                if cur_seq == last_sent_seq and is_fresh:
+                    self._cond.wait(timeout=0.5)
+                    entry = self._frames.get(camera_id)
+                    cur_seq = entry[2] if entry is not None else 0
+                    is_fresh = entry is not None and (time.time() - entry[1]) < self._stale_after_seconds
+
+            now = time.time()
+            elapsed = now - last_sent_at
+            if elapsed < min_interval:
+                time.sleep(min_interval - elapsed)
+
             jpg = self.get_latest_jpeg(camera_id)
+            last_sent_seq = cur_seq
+            last_sent_at = time.time()
             if jpg:
                 yield (
                     b"--frame\r\n"
@@ -109,4 +130,5 @@ class LiveStreamHub:
                     + jpg
                     + b"\r\n"
                 )
-            time.sleep(interval)
+            if not is_fresh:
+                time.sleep(0.8)
