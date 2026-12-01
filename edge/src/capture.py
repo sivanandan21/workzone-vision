@@ -24,6 +24,24 @@ class FramePacket:
     timestamp_epoch: float
 
 
+def _normalize_rtsp_source(source: Union[str, int]) -> Union[str, int]:
+    """Convert digit strings to webcam indices and percent-encode '@' in RTSP passwords."""
+    if isinstance(source, str) and source.isdigit():
+        return int(source)
+    if isinstance(source, str) and source.lower().startswith("rtsp://"):
+        body = source[7:]
+        slash_idx = body.find("/")
+        authority = body if slash_idx == -1 else body[:slash_idx]
+        rest = "" if slash_idx == -1 else body[slash_idx:]
+        if authority.count("@") > 1:
+            creds, host = authority.rsplit("@", 1)
+            if ":" in creds:
+                user, pw = creds.split(":", 1)
+                creds = f"{user}:{pw.replace('@', '%40')}"
+            return f"rtsp://{creds}@{host}{rest}"
+    return source
+
+
 class LatestFrameStream:
     """Continuously grabs frames on a daemon thread and retains ONLY the latest frame."""
 
@@ -34,7 +52,7 @@ class LatestFrameStream:
         reconnect_delay_sec: float = 1.5,
     ) -> None:
         self.camera_id = camera_id
-        self.source = int(source) if isinstance(source, str) and source.isdigit() else source
+        self.source = _normalize_rtsp_source(source)
         self.reconnect_delay_sec = reconnect_delay_sec
 
         self._lock = threading.Lock()
