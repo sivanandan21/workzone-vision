@@ -41,6 +41,9 @@ class VexdetEdgeConfig(BaseModel):
     clahe_clip_limit: float = Field(default=2.0, ge=0.1, le=20.0)
     clahe_tile_grid: Tuple[int, int] = (8, 8)
     input_size: Tuple[int, int] = (560, 560)
+    enable_tta: bool = False
+    low_light_threshold: float = Field(default=85.0, ge=0.0, le=255.0)
+    enable_low_light_fusion: bool = True
 
     @field_validator("model_name")
     @classmethod

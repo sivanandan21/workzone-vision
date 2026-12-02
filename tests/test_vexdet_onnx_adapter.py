@@ -12,6 +12,8 @@ from edge.src.vision_utils import (
     compute_blur_score,
     deduplicate_detections,
     enhance_cctv_frame,
+    enhance_low_light_bgr,
+    fuse_boxes_wbf,
 )
 
 
@@ -99,3 +101,27 @@ def test_decode_rfdetr_onnx_outputs() -> None:
     assert len(c_boxes) == 1
     assert c_cids.tolist() == [1]
     assert c_names == ["person"]
+
+
+def test_low_light_boost_and_wbf_fusion() -> None:
+    very_dark = np.full((120, 120, 3), 18, dtype=np.uint8)
+    very_dark[20:100, 30:90] = 35
+    boosted = enhance_cctv_frame(very_dark, clip_limit=2.0, tile_grid=(8, 8))
+    assert float(np.mean(boosted)) > float(np.mean(very_dark)) * 2.0
+
+    preview_lit = enhance_low_light_bgr(very_dark)
+    assert float(np.mean(preview_lit)) > float(np.mean(very_dark)) * 2.0
+
+    well_lit = np.full((120, 120, 3), 140, dtype=np.uint8)
+    assert np.array_equal(enhance_low_light_bgr(well_lit), well_lit)
+
+    # Verify Weighted Boxes Fusion clusters multi-pass detections into weighted average + consensus boost
+    boxes = np.array([[100, 100, 200, 300], [110, 104, 210, 296]], dtype=np.float32)
+    scores = np.array([0.80, 0.40], dtype=np.float32)
+    cids = np.array([1, 1], dtype=np.int32)
+    f_boxes, f_scores, f_cids, f_names = fuse_boxes_wbf(boxes, scores, cids, ["person", "person"], iou_threshold=0.55)
+    assert len(f_boxes) == 1
+    assert float(f_scores[0]) > 0.80
+    assert float(f_boxes[0][0]) == pytest.approx(103.33, abs=0.2)
+    assert f_cids.tolist() == [1]
+    assert f_names == ["person"]

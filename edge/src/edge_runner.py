@@ -18,7 +18,7 @@ import numpy as np
 from edge.src.capture import FramePacket, LatestFrameStream, SequentialVideoReader, _normalize_rtsp_source
 from edge.src.config import SystemConfig
 from edge.src.detector import DetectionBatch, PersonDetectorBackend, VexdetOnnxDetector
-from edge.src.vision_utils import compute_iou_matrix
+from edge.src.vision_utils import compute_iou_matrix, enhance_low_light_bgr
 from edge.src.publisher import CloudEventPublisher
 from edge.src.reid import CrossingReIDMatcher
 from edge.src.tracker import IndependentCameraTracker
@@ -182,7 +182,7 @@ class EdgePipelineProcessor:
         prev_held = [
             (hb, hlbl, hts)
             for hb, hlbl, hts in self._held_boxes.get(cam_id, [])
-            if (now_hold - hts) <= 1.5
+            if (now_hold - hts) <= 2.0
         ]
         if prev_held:
             if fresh_boxes:
@@ -252,8 +252,9 @@ class EdgePipelineProcessor:
         try:
             from edge.src.vision_utils import annotate_monitor_frame
 
+            visible_bgr = enhance_low_light_bgr(frame_bgr)
             annotated = annotate_monitor_frame(
-                frame_bgr,
+                visible_bgr,
                 boxes_with_labels=boxes_labels,
                 tripwire_segment=None,
                 tripwire_label="",

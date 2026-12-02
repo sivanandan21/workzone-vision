@@ -33,7 +33,7 @@ def enhance_cctv_frame(
     clip_limit: float = 2.0,
     tile_grid: Tuple[int, int] = (8, 8),
 ) -> np.ndarray:
-    """Apply LAB L-channel CLAHE enhancement on an RGB image (from VEXDET)."""
+    """Apply adaptive low-light shadow recovery + LAB L-channel CLAHE (from VEXDET)."""
     if image_rgb.ndim != 3 or image_rgb.shape[2] != 3:
         raise ValueError(f"Expected RGB image (H, W, 3), got {image_rgb.shape}")
     if image_rgb.dtype != np.uint8:
@@ -41,13 +41,41 @@ def enhance_cctv_frame(
 
     lab = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
+    mean_l = float(np.mean(l_ch))
+    eff_clip = float(clip_limit)
+
+    # Low-light AI shadow boost: lift dark pixels via fast LUT gamma before local CLAHE
+    if mean_l < 100.0:
+        gamma = float(np.clip(mean_l / 120.0, 0.35, 0.90))
+        lut = np.array(
+            [min(255, int(round(((i / 255.0) ** gamma) * 255.0))) for i in range(256)],
+            dtype=np.uint8,
+        )
+        l_ch = cv2.LUT(l_ch, lut)
+        eff_clip = max(eff_clip, 4.0 if mean_l < 65.0 else 3.0)
+
     clahe = cv2.createCLAHE(
-        clipLimit=float(clip_limit),
+        clipLimit=eff_clip,
         tileGridSize=(int(tile_grid[0]), int(tile_grid[1])),
     )
     l_enhanced = clahe.apply(l_ch)
     merged = cv2.merge([l_enhanced, a_ch, b_ch])
     return cv2.cvtColor(merged, cv2.COLOR_LAB2RGB)
+
+
+def enhance_low_light_bgr(
+    frame_bgr: np.ndarray,
+    brightness_threshold: float = 78.0,
+    clip_limit: float = 3.2,
+) -> np.ndarray:
+    """Brighten dim CCTV frames for live monitoring while leaving well-lit scenes untouched."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return frame_bgr
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    if float(np.mean(gray)) >= float(brightness_threshold):
+        return frame_bgr
+    enhanced_rgb = enhance_cctv_frame(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB), clip_limit=clip_limit)
+    return cv2.cvtColor(enhanced_rgb, cv2.COLOR_RGB2BGR)
 
 
 def compute_iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
@@ -97,6 +125,73 @@ def deduplicate_detections(
         scores[kept],
         class_ids[kept],
         [class_names[i] for i in keep_indices],
+    )
+
+
+def fuse_boxes_wbf(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    class_ids: np.ndarray,
+    class_names: List[str],
+    iou_threshold: float = 0.55,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[str]]:
+    """Weighted Boxes Fusion (from VEXDET) averaging multi-pass TTA/low-light boxes."""
+    if len(boxes) == 0:
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=np.int32),
+            [],
+        )
+
+    fused_boxes: List[np.ndarray] = []
+    fused_scores: List[float] = []
+    fused_cids: List[int] = []
+    fused_names: List[str] = []
+    names_arr = np.asarray(class_names, dtype=object)
+
+    for cls in np.unique(class_ids):
+        mask = class_ids == cls
+        c_boxes = boxes[mask]
+        c_scores = scores[mask]
+        c_names = names_arr[mask]
+        order = np.argsort(-c_scores)
+
+        clusters: List[dict] = []
+        for idx in order:
+            b = c_boxes[idx]
+            s = float(c_scores[idx])
+            n = str(c_names[idx])
+            best_idx = -1
+            best_iou = 0.0
+            for ci, cl in enumerate(clusters):
+                iou = float(compute_iou_matrix(b[None, :], cl["fused"][None, :])[0, 0])
+                if iou >= iou_threshold and iou > best_iou:
+                    best_iou = iou
+                    best_idx = ci
+            if best_idx >= 0:
+                cl = clusters[best_idx]
+                cl["boxes"].append(b)
+                cl["scores"].append(s)
+                w = np.asarray(cl["scores"], dtype=np.float32)[:, None]
+                cl["fused"] = np.sum(np.asarray(cl["boxes"], dtype=np.float32) * w, axis=0) / float(np.sum(w))
+            else:
+                clusters.append({"boxes": [b], "scores": [s], "fused": b.copy(), "name": n})
+
+        for cl in clusters:
+            top_score = float(max(cl["scores"]))
+            n_hits = len(cl["scores"])
+            boosted = min(1.0, top_score * (1.0 + 0.05 * min(n_hits - 1, 3)))
+            fused_boxes.append(cl["fused"])
+            fused_scores.append(boosted)
+            fused_cids.append(int(cls))
+            fused_names.append(cl["name"])
+
+    return (
+        np.asarray(fused_boxes, dtype=np.float32),
+        np.asarray(fused_scores, dtype=np.float32),
+        np.asarray(fused_cids, dtype=np.int32),
+        fused_names,
     )
 
 

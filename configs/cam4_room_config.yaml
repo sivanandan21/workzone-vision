@@ -2,16 +2,19 @@
 
 vexdet:
   onnx_path: "models/vexdet.onnx"
-  model_name: "RFDETRMedium"
+  model_name: "RFDETRLarge"
   target_classes:
     - "person"
   confidence_threshold: 0.25
   dedup_iou_threshold: 0.50
   blur_threshold: 100.0
   enable_clahe: true
-  clahe_clip_limit: 2.0
+  clahe_clip_limit: 2.5
   clahe_tile_grid: [8, 8]
-  input_size: [576, 576]
+  input_size: [704, 704]
+  enable_tta: true
+  low_light_threshold: 90.0
+  enable_low_light_fusion: true
 
 cameras:
   cam_1:

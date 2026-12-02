@@ -17,6 +17,7 @@ from edge.src.vision_utils import (
     compute_blur_score,
     deduplicate_detections,
     enhance_cctv_frame,
+    fuse_boxes_wbf,
 )
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -220,11 +221,12 @@ class VexdetOnnxDetector:
             kept_names,
         )
 
-    def detect(self, frame_bgr: np.ndarray) -> DetectionBatch:
-        """Run VEXDET ONNX person detection on a BGR frame."""
-        orig_h, orig_w = frame_bgr.shape[:2]
-        frame_rgb, blur_score = self.preprocess_bgr(frame_bgr)
-
+    def _run_single_pass(
+        self,
+        frame_rgb: np.ndarray,
+        orig_h: int,
+        orig_w: int,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[str]]:
         if self._rfdetr_predictor is not None:
             raw_dets = self._rfdetr_predictor.predict(frame_rgb, threshold=self.config.confidence_threshold)
             boxes = np.asarray(raw_dets.xyxy, dtype=np.float32)
@@ -232,25 +234,58 @@ class VexdetOnnxDetector:
             cids = np.asarray(raw_dets.class_id, dtype=np.int32)
             raw_names = (raw_dets.data or {}).get("class_name", ["person"] * len(boxes))
             names = [str(n) for n in raw_names]
-            # Filter to target classes
             allowed = {c.lower() for c in self.config.target_classes} | {
                 k.lower() for k in self.config.custom_class_map.keys()
             }
             mask = [i for i, n in enumerate(names) if n.lower() in allowed]
             if mask:
-                boxes = boxes[mask]
-                scores = scores[mask]
-                cids = cids[mask]
-                names = [names[i] for i in mask]
-            else:
-                boxes = np.empty((0, 4), dtype=np.float32)
-                scores = np.empty((0,), dtype=np.float32)
-                cids = np.empty((0,), dtype=np.int32)
-                names = []
-        else:
-            tensor = self._prepare_tensor(frame_rgb)
-            outputs = self._ort_session.run(None, {self._input_name: tensor})
-            boxes, scores, cids, names = self._decode_onnx_outputs(outputs, orig_h, orig_w)
+                return boxes[mask], scores[mask], cids[mask], [names[i] for i in mask]
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.int32),
+                [],
+            )
+
+        tensor = self._prepare_tensor(frame_rgb)
+        outputs = self._ort_session.run(None, {self._input_name: tensor})
+        return self._decode_onnx_outputs(outputs, orig_h, orig_w)
+
+    def detect(self, frame_bgr: np.ndarray) -> DetectionBatch:
+        """Run VEXDET RF-DETR ONNX detection with low-light boost and optional TTA/WBF fusion."""
+        orig_h, orig_w = frame_bgr.shape[:2]
+        raw_luma = float(np.mean(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)))
+        frame_rgb, blur_score = self.preprocess_bgr(frame_bgr)
+
+        boxes, scores, cids, names = self._run_single_pass(frame_rgb, orig_h, orig_w)
+
+        is_low_light = bool(self.config.enable_low_light_fusion and raw_luma < self.config.low_light_threshold)
+        if self.config.enable_tta or is_low_light:
+            aux_rgb = np.ascontiguousarray(np.fliplr(frame_rgb))
+            if is_low_light:
+                # Extra shadow-boosted flipped pass for low-light recall
+                raw_rgb = np.ascontiguousarray(np.fliplr(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)))
+                aux_rgb = enhance_cctv_frame(raw_rgb, clip_limit=max(4.5, float(self.config.clahe_clip_limit)), tile_grid=self.config.clahe_tile_grid)
+
+            f_boxes, f_scores, f_cids, f_names = self._run_single_pass(aux_rgb, orig_h, orig_w)
+            if len(f_boxes) > 0:
+                unflipped = f_boxes.copy()
+                unflipped[:, 0] = float(orig_w) - f_boxes[:, 2]
+                unflipped[:, 2] = float(orig_w) - f_boxes[:, 0]
+                if len(boxes) > 0:
+                    all_boxes = np.concatenate([boxes, unflipped], axis=0)
+                    all_scores = np.concatenate([scores, f_scores], axis=0)
+                    all_cids = np.concatenate([cids, f_cids], axis=0)
+                    all_names = names + f_names
+                    boxes, scores, cids, names = fuse_boxes_wbf(
+                        all_boxes,
+                        all_scores,
+                        all_cids,
+                        all_names,
+                        iou_threshold=0.55,
+                    )
+                else:
+                    boxes, scores, cids, names = unflipped, f_scores, f_cids, f_names
 
         boxes, scores, cids, names = deduplicate_detections(
             boxes=boxes,
