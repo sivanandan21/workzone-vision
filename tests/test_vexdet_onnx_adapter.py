@@ -85,3 +85,17 @@ def test_decode_rfdetr_onnx_outputs() -> None:
     assert names == ["person", "student_1"]
     assert boxes[0][0] == pytest.approx(256.0)
     assert boxes[0][2] == pytest.approx(384.0)
+
+    # Verify 91-class COCO ONNX keeps class 1 ('person') and ignores class 0 background
+    coco_det = VexdetOnnxDetector.__new__(VexdetOnnxDetector)
+    coco_det.config = VexdetEdgeConfig(model_name="RFDETRMedium", confidence_threshold=0.45)
+    coco_det.coco_person_class_id = 1
+    coco_det.class_id_to_name = {}
+    coco_boxes = np.array([[[0.5, 0.5, 0.2, 0.4], [0.3, 0.3, 0.2, 0.4]]], dtype=np.float32)
+    coco_logits = np.full((1, 2, 91), -4.0, dtype=np.float32)
+    coco_logits[0, 0, 0] = 3.0   # class 0 background -> ignore
+    coco_logits[0, 1, 1] = 3.0   # class 1 person -> keep
+    c_boxes, _, c_cids, c_names = coco_det._decode_onnx_outputs([coco_boxes, coco_logits], orig_h=480, orig_w=640)
+    assert len(c_boxes) == 1
+    assert c_cids.tolist() == [1]
+    assert c_names == ["person"]

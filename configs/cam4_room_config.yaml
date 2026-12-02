@@ -2,7 +2,7 @@
 
 vexdet:
   onnx_path: "models/vexdet.onnx"
-  model_name: "RFDETRNano"
+  model_name: "RFDETRMedium"
   target_classes:
     - "person"
   confidence_threshold: 0.25
@@ -11,7 +11,7 @@ vexdet:
   enable_clahe: true
   clahe_clip_limit: 2.0
   clahe_tile_grid: [8, 8]
-  input_size: [560, 560]
+  input_size: [576, 576]
 
 cameras:
   cam_1:

@@ -54,124 +54,6 @@ class PersonDetectorBackend(Protocol):
         ...
 
 
-class OpenCVHogPersonDetector:
-    """Built-in OpenCV HOG person detector for quick live camera testing without ONNX weights."""
-
-    def __init__(self, config: VexdetEdgeConfig) -> None:
-        self.config = config
-        self._hog = cv2.HOGDescriptor()
-        self._hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
-
-    def detect(self, frame_bgr: np.ndarray) -> DetectionBatch:
-        blur_score = compute_blur_score(frame_bgr)
-        h, w = frame_bgr.shape[:2]
-        scale = 1.0
-        proc = frame_bgr
-        if w > 480:
-            scale = 480.0 / float(w)
-            proc = cv2.resize(frame_bgr, (480, max(1, int(round(h * scale)))))
-        if self.config.enable_clahe:
-            proc = enhance_cctv_frame(proc, self.config.clahe_clip_limit, self.config.clahe_tile_grid)
-
-        rects, weights = self._hog.detectMultiScale(
-            proc,
-            winStride=(8, 8),
-            padding=(8, 8),
-            scale=1.08,
-        )
-        if len(rects) == 0:
-            return DetectionBatch(
-                boxes_xyxy=np.empty((0, 4), dtype=np.float32),
-                scores=np.empty((0,), dtype=np.float32),
-                class_ids=np.empty((0,), dtype=np.int32),
-                class_names=[],
-                blur_score=blur_score,
-            )
-
-        boxes = []
-        scores = []
-        for (x, y, bw, bh), wt in zip(rects, weights):
-            conf = float(min(0.99, max(0.0, 0.5 + 0.3 * float(wt))))
-            if conf < self.config.confidence_threshold:
-                continue
-            boxes.append([x / scale, y / scale, (x + bw) / scale, (y + bh) / scale])
-            scores.append(conf)
-
-        if not boxes:
-            return DetectionBatch(
-                boxes_xyxy=np.empty((0, 4), dtype=np.float32),
-                scores=np.empty((0,), dtype=np.float32),
-                class_ids=np.empty((0,), dtype=np.int32),
-                class_names=[],
-                blur_score=blur_score,
-            )
-
-        boxes_arr = np.asarray(boxes, dtype=np.float32)
-        scores_arr = np.asarray(scores, dtype=np.float32)
-        class_ids = np.ones((len(boxes_arr),), dtype=np.int32)
-        class_names = ["person"] * len(boxes_arr)
-        boxes_arr, scores_arr, class_ids, class_names = deduplicate_detections(
-            boxes_arr,
-            scores_arr,
-            class_ids,
-            class_names,
-            iou_threshold=self.config.dedup_iou_threshold,
-        )
-        return DetectionBatch(
-            boxes_xyxy=boxes_arr,
-            scores=scores_arr,
-            class_ids=class_ids,
-            class_names=class_names,
-            blur_score=blur_score,
-        )
-
-
-class YoloPersonDetector:
-    """Fast deep-learning person detector using Ultralytics YOLO weights for accurate CCTV/seated detection."""
-
-    def __init__(self, config: VexdetEdgeConfig, weights_path: str = "models/yolo11m.pt", conf_thresh: float = 0.15) -> None:
-        from ultralytics import YOLO
-
-        self.config = config
-        self.conf_thresh = conf_thresh
-        self._model = YOLO(weights_path)
-
-    def detect(self, frame_bgr: np.ndarray) -> DetectionBatch:
-        blur_score = compute_blur_score(frame_bgr)
-        proc = frame_bgr
-        if self.config.enable_clahe:
-            proc = enhance_cctv_frame(proc, self.config.clahe_clip_limit, self.config.clahe_tile_grid)
-
-        res = self._model.predict(proc, classes=[0], conf=self.conf_thresh, iou=0.45, imgsz=640, verbose=False)[0]
-        if res.boxes is None or len(res.boxes) == 0:
-            return DetectionBatch(
-                boxes_xyxy=np.empty((0, 4), dtype=np.float32),
-                scores=np.empty((0,), dtype=np.float32),
-                class_ids=np.empty((0,), dtype=np.int32),
-                class_names=[],
-                blur_score=blur_score,
-            )
-
-        boxes_arr = res.boxes.xyxy.cpu().numpy().astype(np.float32)
-        scores_arr = res.boxes.conf.cpu().numpy().astype(np.float32)
-        class_ids = np.ones((len(boxes_arr),), dtype=np.int32)
-        class_names = ["person"] * len(boxes_arr)
-        boxes_arr, scores_arr, class_ids, class_names = deduplicate_detections(
-            boxes_arr,
-            scores_arr,
-            class_ids,
-            class_names,
-            iou_threshold=self.config.dedup_iou_threshold,
-        )
-        return DetectionBatch(
-            boxes_xyxy=boxes_arr,
-            scores=scores_arr,
-            class_ids=class_ids,
-            class_names=class_names,
-            blur_score=blur_score,
-        )
-
-
 class VexdetOnnxDetector:
     """Lightweight ONNX Runtime detector following the VEXDET RF-DETR ONNX contract."""
 
@@ -186,7 +68,7 @@ class VexdetOnnxDetector:
 
         self.config = config
         self.coco_person_class_id = coco_person_class_id
-        self.class_id_to_name = class_id_to_name or {0: "person", 1: "person"}
+        self.class_id_to_name = dict(class_id_to_name) if class_id_to_name else {}
         self._rfdetr_predictor = None
         self._ort_session = None
         self._input_name = "input"
@@ -287,11 +169,18 @@ class VexdetOnnxDetector:
         kept_cids: List[int] = []
         kept_names: List[str] = []
 
+        is_coco_91 = int(raw_logits.shape[-1]) >= 80
         is_normalized = bool(np.max(np.abs(raw_boxes)) <= 1.5)
         for box, score, cid in zip(raw_boxes, scores, class_ids):
             if float(score) < self.config.confidence_threshold:
                 continue
-            cname = self.class_id_to_name.get(int(cid), "person" if int(cid) in (0, self.coco_person_class_id) else f"class_{cid}")
+            cid_int = int(cid)
+            if cid_int in self.class_id_to_name:
+                cname = self.class_id_to_name[cid_int]
+            elif is_coco_91:
+                cname = "person" if cid_int == self.coco_person_class_id else f"class_{cid_int}"
+            else:
+                cname = "person" if cid_int in (0, self.coco_person_class_id) else f"class_{cid_int}"
             if allowed_names and cname.lower() not in allowed_names:
                 continue
 
