@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY edge/requirements.txt /app/edge/requirements.txt
 RUN pip install --no-cache-dir -r /app/edge/requirements.txt && \
     pip uninstall -y onnxruntime || true && \
-    pip install --no-cache-dir "onnxruntime-gpu[cuda,cudnn]>=1.19.0"
+    pip install --no-cache-dir "onnxruntime-gpu[cuda,cudnn]==1.24.4" nvidia-cublas-cu12
 
 COPY configs/ /app/configs/
 COPY edge/ /app/edge/
