@@ -228,23 +228,30 @@ def annotate_monitor_frame(
                 cv2.LINE_AA,
             )
 
+    scale = max(1.0, float(canvas.shape[0]) / 720.0)
+    box_thick = max(2, int(round(2.0 * scale)))
+    font_scale = round(0.52 * scale, 2)
+    font_thick = max(2, int(round(1.8 * scale)))
+    pad_x = max(5, int(round(5.0 * scale)))
+    pad_y = max(5, int(round(5.0 * scale)))
+
     for (bx1, by1, bx2, by2), label in boxes_with_labels:
         ix1, iy1, ix2, iy2 = int(bx1), int(by1), int(bx2), int(by2)
         box_color = (95, 235, 95)
-        cv2.rectangle(canvas, (ix1, iy1), (ix2, iy2), box_color, 2, cv2.LINE_AA)
+        cv2.rectangle(canvas, (ix1, iy1), (ix2, iy2), box_color, box_thick, cv2.LINE_AA)
 
-        (lw, lh), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2)
-        tag_y1 = max(0, iy1 - lh - baseline - 6)
-        tag_x2 = min(canvas.shape[1] - 1, ix1 + lw + 10)
+        (lw, lh), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thick)
+        tag_y1 = max(0, iy1 - lh - baseline - pad_y - 2)
+        tag_x2 = min(canvas.shape[1] - 1, ix1 + lw + pad_x * 2)
         cv2.rectangle(canvas, (ix1, tag_y1), (tag_x2, iy1), box_color, -1)
         cv2.putText(
             canvas,
             label,
-            (ix1 + 5, iy1 - 5),
+            (ix1 + pad_x, max(lh + 2, iy1 - pad_y)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
+            font_scale,
             (15, 35, 15),
-            2,
+            font_thick,
             cv2.LINE_AA,
         )
 

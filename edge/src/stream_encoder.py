@@ -17,17 +17,20 @@ import numpy as np
 logger = logging.getLogger("workzone.stream_encoder")
 
 
-def compute_display_resolution(frame_w: int, frame_h: int) -> Tuple[int, int]:
+def compute_display_resolution(frame_w: int, frame_h: int, target_height: Optional[int] = None) -> Tuple[int, int]:
     """Return high-clarity even-aligned display resolution for live CCTV streams.
 
-    Converts anamorphic 960x1080 (1080N DVR) streams to crisp 1440x1080 (4:3)
-    without discarding any vertical lines. Other resolutions stay full size.
+    Converts anamorphic 960x1080 (1080N DVR) streams to crisp 4:3 proportions
+    (1440x1080 at native height, or 2880x2160 when target_height=2160 for 4K).
     """
-    if frame_w == 960 and frame_h == 1080:
-        return 1440, 1080
-    even_w = max(2, int(frame_w) & ~1)
-    even_h = max(2, int(frame_h) & ~1)
-    return even_w, even_h
+    base_w = 1440 if (frame_w == 960 and frame_h == 1080) else max(2, int(frame_w))
+    base_h = max(2, int(frame_h))
+    if target_height is not None and target_height > base_h:
+        scale = float(target_height) / float(base_h)
+        dst_w = max(2, int(round(base_w * scale)) & ~1)
+        dst_h = max(2, int(target_height) & ~1)
+        return dst_w, dst_h
+    return max(2, base_w & ~1), max(2, base_h & ~1)
 
 
 def scale_boxes_for_display(
@@ -95,41 +98,83 @@ class Fmp4H264Encoder:
         self.bitrate_kbps = max(200, int(bitrate_kbps))
         self.gop_frames = max(1, int(gop_frames))
 
-        self._sink = _ByteChunkSink()
-        self._container = av.open(
-            self._sink,
-            mode="w",
-            format="mp4",
-            options={
-                "movflags": "frag_keyframe+frag_every_frame+empty_moov+default_base_moof",
-                "flush_packets": "1",
-            },
-        )
-        self._stream = self._container.add_stream(
-            "libx264",
-            rate=self.fps,
-            options={
-                "preset": "superfast",
-                "tune": "zerolatency",
-                "profile": "baseline",
-                "g": str(self.gop_frames),
-                "keyint_min": str(self.gop_frames),
-                "sc_threshold": "0",
-                "maxrate": f"{self.bitrate_kbps}k",
-                "bufsize": f"{self.bitrate_kbps * 2}k",
-            },
-        )
-        self._stream.bit_rate = self.bitrate_kbps * 1000
-        self._stream.width = self.width
-        self._stream.height = self.height
-        self._stream.pix_fmt = "yuv420p"
-        self._stream.time_base = Fraction(1, 90000)
-
+        self._sink, self._container, self._stream, self.codec_name = self._create_encoder()
         self._start_wall: Optional[float] = None
         self._last_pts: int = -1
         self._raw_buf = bytearray()
         self._pending_keyframes: Deque[bool] = deque()
         self.init_segment: Optional[bytes] = None
+
+    def _create_encoder(self) -> Tuple[_ByteChunkSink, Any, Any, str]:
+        candidates = (
+            (
+                "h264_nvenc",
+                {
+                    "preset": "p2",
+                    "tune": "ull",
+                    "zerolatency": "1",
+                    "rc": "vbr",
+                    "cq": "22",
+                    "maxrate": f"{self.bitrate_kbps}k",
+                    "bufsize": f"{self.bitrate_kbps * 2}k",
+                    "g": str(self.gop_frames),
+                    "bf": "0",
+                    "delay": "0",
+                },
+            ),
+            (
+                "libx264",
+                {
+                    "preset": "superfast",
+                    "tune": "zerolatency",
+                    "profile": "baseline",
+                    "g": str(self.gop_frames),
+                    "keyint_min": str(self.gop_frames),
+                    "sc_threshold": "0",
+                    "maxrate": f"{self.bitrate_kbps}k",
+                    "bufsize": f"{self.bitrate_kbps * 2}k",
+                },
+            ),
+        )
+        last_exc: Optional[Exception] = None
+        for codec_name, opts in candidates:
+            sink = _ByteChunkSink()
+            mux = None
+            try:
+                mux = self._av.open(
+                    sink,
+                    mode="w",
+                    format="mp4",
+                    options={
+                        "movflags": "frag_keyframe+frag_every_frame+empty_moov+default_base_moof",
+                        "flush_packets": "1",
+                    },
+                )
+                stream = mux.add_stream(codec_name, rate=self.fps, options=opts)
+                stream.bit_rate = self.bitrate_kbps * 1000
+                stream.width = self.width
+                stream.height = self.height
+                stream.pix_fmt = "yuv420p"
+                stream.time_base = Fraction(1, 90000)
+                # Eagerly open codec context to confirm NVENC hardware availability before first frame
+                stream.codec_context.open()
+                logger.info(
+                    "Fmp4H264Encoder ready: %s %dx%d @ %dfps (%dkbps)",
+                    codec_name,
+                    self.width,
+                    self.height,
+                    self.fps,
+                    self.bitrate_kbps,
+                )
+                return sink, mux, stream, codec_name
+            except Exception as exc:
+                last_exc = exc
+                if mux is not None:
+                    try:
+                        mux.close()
+                    except Exception:
+                        pass
+        raise RuntimeError(f"Unable to initialize H.264 fMP4 encoder: {last_exc}")
 
     def encode_frame(self, frame_bgr: np.ndarray, timestamp: Optional[float] = None) -> Tuple[Optional[bytes], List[Tuple[bool, bytes]]]:
         """Encode one BGR frame and return (new_init_segment, [(is_keyframe, moof+mdat), ...])."""

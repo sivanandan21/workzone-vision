@@ -222,6 +222,7 @@ def test_lut_tensor_prep_and_fmp4_encoder() -> None:
     assert np.allclose(actual, expected, atol=1e-6)
 
     assert compute_display_resolution(960, 1080) == (1440, 1080)
+    assert compute_display_resolution(960, 1080, target_height=2160) == (2880, 2160)
     assert compute_display_resolution(1280, 720) == (1280, 720)
     scaled = scale_boxes_for_display([((100.0, 200.0, 300.0, 500.0), "Person 1")], 960, 1080, 1440, 1080)
     assert scaled[0][0] == pytest.approx((150.0, 200.0, 450.0, 500.0))

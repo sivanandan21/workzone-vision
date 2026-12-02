@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { FileText, RefreshCw, Shield } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { FileText, Maximize2, Minimize2, RefreshCw, Shield } from 'lucide-react';
 import {
   downloadReport,
   fetchStreamStatus,
@@ -15,16 +15,71 @@ const DEFAULT_SESSION: AuthSession = {
   role: 'Authorities',
 };
 
+const CAMERA_CARDS: ReadonlyArray<{ id: 'cam_1' | 'cam_2'; label: string; title: string }> = [
+  { id: 'cam_1', label: 'Camera 1', title: 'Camera 1 (Room 1 Main Entry/Exit)' },
+  { id: 'cam_2', label: 'Camera 2', title: 'Camera 2 (Room 2 Connecting Door)' },
+];
+
 export function App() {
   const [liveFeed, setLiveFeed] = useState<boolean>(true);
   const [streamVersion, setStreamVersion] = useState<number>(() => Date.now());
   const [exporting, setExporting] = useState<boolean>(false);
   const [reportModalOpen, setReportModalOpen] = useState<boolean>(false);
   const [reportError, setReportError] = useState<string | null>(null);
+  const [fullscreenCam, setFullscreenCam] = useState<'cam_1' | 'cam_2' | null>(null);
+  const camRefs = useRef<Record<'cam_1' | 'cam_2', HTMLDivElement | null>>({
+    cam_1: null,
+    cam_2: null,
+  });
   const [streamStatus, setStreamStatus] = useState<StreamStatusResponse>({
     cam_1: { live: false, frames_received: 0, last_frame_age_sec: null },
     cam_2: { live: false, frames_received: 0, last_frame_age_sec: null },
   });
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      if (!document.fullscreenElement) {
+        setFullscreenCam(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setFullscreenCam(null);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
+
+  const toggleFullscreen = useCallback(
+    async (camId: 'cam_1' | 'cam_2') => {
+      if (fullscreenCam === camId) {
+        setFullscreenCam(null);
+        if (document.fullscreenElement && document.exitFullscreen) {
+          try {
+            await document.exitFullscreen();
+          } catch {
+            // Ignore exit errors in embedded environments
+          }
+        }
+        return;
+      }
+      setFullscreenCam(camId);
+      const container = camRefs.current[camId];
+      if (container && typeof container.requestFullscreen === 'function') {
+        try {
+          await container.requestFullscreen();
+        } catch {
+          // CSS fixed full-viewport overlay remains active as clean fallback
+        }
+      }
+    },
+    [fullscreenCam],
+  );
 
   const pollStatus = useCallback(async () => {
     try {
@@ -153,43 +208,54 @@ export function App() {
           <h2 className="mb-3.5 text-sm font-semibold text-white">Live Camera Detection</h2>
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            {/* Camera 1 */}
-            <div className="overflow-hidden rounded-lg border border-[#2b3752] bg-[#0e1523]">
-              <div className="flex items-center justify-between border-b border-[#253047] bg-[#192234] px-3.5 py-2">
-                <span className="text-xs font-medium text-slate-200">
-                  Camera 1 (Room 1 Main Entry/Exit)
-                </span>
-                {renderBadge('cam_1')}
-              </div>
-              <div className="aspect-[4/3] w-full bg-[#0c121e]">
-                <LiveCameraPlayer
-                  camId="cam_1"
-                  alt="Camera 1 (Room 1 Main Entry/Exit)"
-                  liveFeed={liveFeed}
-                  streamVersion={streamVersion}
-                  fmp4Ready={streamStatus.cam_1?.fmp4_ready}
-                />
-              </div>
-            </div>
-
-            {/* Camera 2 */}
-            <div className="overflow-hidden rounded-lg border border-[#2b3752] bg-[#0e1523]">
-              <div className="flex items-center justify-between border-b border-[#253047] bg-[#192234] px-3.5 py-2">
-                <span className="text-xs font-medium text-slate-200">
-                  Camera 2 (Room 2 Connecting Door)
-                </span>
-                {renderBadge('cam_2')}
-              </div>
-              <div className="aspect-[4/3] w-full bg-[#0c121e]">
-                <LiveCameraPlayer
-                  camId="cam_2"
-                  alt="Camera 2 (Room 2 Connecting Door)"
-                  liveFeed={liveFeed}
-                  streamVersion={streamVersion}
-                  fmp4Ready={streamStatus.cam_2?.fmp4_ready}
-                />
-              </div>
-            </div>
+            {CAMERA_CARDS.map((cam) => {
+              const isFs = fullscreenCam === cam.id;
+              return (
+                <div
+                  key={cam.id}
+                  ref={(el) => {
+                    camRefs.current[cam.id] = el;
+                  }}
+                  className={
+                    isFs
+                      ? 'fixed inset-0 z-50 flex flex-col bg-[#060a12]'
+                      : 'overflow-hidden rounded-lg border border-[#2b3752] bg-[#0e1523]'
+                  }
+                >
+                  <div className="flex items-center justify-between border-b border-[#253047] bg-[#192234] px-3.5 py-2">
+                    <span className="text-xs font-medium text-slate-200">{cam.title}</span>
+                    <div className="flex items-center gap-2">
+                      {renderBadge(cam.id)}
+                      <button
+                        type="button"
+                        onClick={() => void toggleFullscreen(cam.id)}
+                        aria-label={isFs ? `Exit Fullscreen ${cam.label}` : `Fullscreen ${cam.label}`}
+                        title={isFs ? 'Exit Fullscreen (Esc)' : 'View Fullscreen'}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#2f3d59] bg-[#111929] text-slate-300 transition hover:bg-[#24314d] hover:text-white"
+                      >
+                        {isFs ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    onDoubleClick={() => void toggleFullscreen(cam.id)}
+                    className={
+                      isFs
+                        ? 'flex min-h-0 flex-1 items-center justify-center bg-black'
+                        : 'aspect-[4/3] w-full cursor-pointer bg-[#0c121e]'
+                    }
+                  >
+                    <LiveCameraPlayer
+                      camId={cam.id}
+                      alt={cam.title}
+                      liveFeed={liveFeed}
+                      streamVersion={streamVersion}
+                      fmp4Ready={streamStatus[cam.id]?.fmp4_ready}
+                    />
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </section>
       </main>

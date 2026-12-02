@@ -112,4 +112,24 @@ describe('WorkZone Vision Simple Monitor UI', () => {
     clickSpy.mockRestore();
     vi.unstubAllGlobals();
   });
+
+  it('toggles per-camera fullscreen view cleanly for Camera 1 and Camera 2', () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+    render(<App />);
+
+    const fsBtn1 = screen.getByRole('button', { name: 'Fullscreen Camera 1' });
+    const fsBtn2 = screen.getByRole('button', { name: 'Fullscreen Camera 2' });
+    expect(fsBtn1).toBeInTheDocument();
+    expect(fsBtn2).toBeInTheDocument();
+
+    fireEvent.click(fsBtn1);
+    expect(screen.getByRole('button', { name: 'Exit Fullscreen Camera 1' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Exit Fullscreen Camera 1' }));
+    expect(screen.getByRole('button', { name: 'Fullscreen Camera 1' })).toBeInTheDocument();
+
+    fireEvent.click(fsBtn2);
+    expect(screen.getByRole('button', { name: 'Exit Fullscreen Camera 2' })).toBeInTheDocument();
+    vi.unstubAllGlobals();
+  });
 });

@@ -66,6 +66,7 @@ class EdgePipelineProcessor:
         self._last_preview_push: Dict[str, float] = {}
         self._last_snapshot_push: Dict[str, float] = {}
         self._fmp4_encoders: Dict[str, Optional[Fmp4H264Encoder]] = {}
+        self._no_4k_fallback: set = set()
         self._overlay_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._active_stream_count = max(
@@ -168,8 +169,8 @@ class EdgePipelineProcessor:
             try:
                 cam_cfg = self.config.cameras.get(cam_id)
                 fps = int(round(cam_cfg.target_fps)) if cam_cfg is not None else 15
-                bitrate = 1050 if self._active_stream_count > 1 else 1500
-                existing = Fmp4H264Encoder(width=dst_w, height=dst_h, fps=fps, bitrate_kbps=bitrate, gop_frames=18)
+                bitrate = 1400 if self._active_stream_count > 1 else 2200
+                existing = Fmp4H264Encoder(width=dst_w, height=dst_h, fps=fps, bitrate_kbps=bitrate, gop_frames=20)
                 self._fmp4_encoders[cam_id] = existing
             except ImportError:
                 return None
@@ -193,47 +194,67 @@ class EdgePipelineProcessor:
         try:
             from edge.src.vision_utils import annotate_monitor_frame
 
-            dst_w, dst_h = compute_display_resolution(frame_w, frame_h)
-            target_bgr = (
-                cv2.resize(frame_bgr, (dst_w, dst_h), interpolation=cv2.INTER_LINEAR)
-                if (dst_w != frame_w or dst_h != frame_h)
-                else frame_bgr
+            ws_active = self._preview_pusher.ws_streaming_active(cam_id)
+            visible_base = enhance_low_light_bgr(frame_bgr)
+            target_height = 2160 if (ws_active and cam_id not in self._no_4k_fallback) else None
+            dst_w, dst_h = compute_display_resolution(frame_w, frame_h, target_height=target_height)
+
+            # Primary: 4K-upscaled hardware-encoded H.264 fragmented MP4 stream via WebSocket
+            if ws_active:
+                encoder = self._get_or_create_fmp4_encoder(cam_id, dst_w, dst_h)
+                if encoder is not None:
+                    # Fallback cleanly to 1440x1080 if host lacks GPU NVENC (remember choice to avoid thrashing)
+                    if encoder.codec_name == "libx264" and dst_h > 1080:
+                        self._no_4k_fallback.add(cam_id)
+                        dst_w, dst_h = compute_display_resolution(frame_w, frame_h, target_height=None)
+                        encoder = self._get_or_create_fmp4_encoder(cam_id, dst_w, dst_h)
+                    if encoder is not None:
+                        target_bgr = (
+                            cv2.resize(visible_base, (dst_w, dst_h), interpolation=cv2.INTER_CUBIC)
+                            if (dst_w != frame_w or dst_h != frame_h)
+                            else visible_base
+                        )
+                        scaled_boxes = scale_boxes_for_display(boxes_labels, frame_w, frame_h, dst_w, dst_h)
+                        annotated = annotate_monitor_frame(
+                            target_bgr,
+                            boxes_with_labels=scaled_boxes,
+                            tripwire_segment=None,
+                            tripwire_label="",
+                        )
+                        init_seg, frags = encoder.encode_frame(annotated, timestamp=now)
+                        if init_seg is not None or frags:
+                            self._preview_pusher.submit_fmp4(cam_id, init_seg, frags)
+                        if (now - self._last_snapshot_push.get(cam_id, 0.0)) >= 1.5:
+                            self._last_snapshot_push[cam_id] = now
+                            snap_w, snap_h = compute_display_resolution(frame_w, frame_h, target_height=None)
+                            snap_img = (
+                                cv2.resize(annotated, (snap_w, snap_h), interpolation=cv2.INTER_AREA)
+                                if (dst_w != snap_w or dst_h != snap_h)
+                                else annotated
+                            )
+                            ok, snap_buf = cv2.imencode(".jpg", snap_img, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+                            if ok:
+                                self._preview_pusher.submit(cam_id, snap_buf.tobytes())
+                        return
+
+            # Fallback: crisp 4:3 HTTP JPEG upload when PyAV/WebSocket endpoint is unavailable
+            max_fb_w = 720 if self._active_stream_count > 1 else 960
+            fb_quality = 72 if self._active_stream_count > 1 else 76
+            fb_w = min(dst_w, max_fb_w)
+            fb_h = max(2, int(round(dst_h * (float(fb_w) / float(dst_w)))) & ~1) if fb_w != dst_w else dst_h
+            fb_base = (
+                cv2.resize(visible_base, (fb_w, fb_h), interpolation=cv2.INTER_AREA)
+                if (fb_w != frame_w or fb_h != frame_h)
+                else visible_base
             )
-            scaled_boxes = scale_boxes_for_display(boxes_labels, frame_w, frame_h, dst_w, dst_h)
-            visible_bgr = enhance_low_light_bgr(target_bgr)
-            annotated = annotate_monitor_frame(
-                visible_bgr,
-                boxes_with_labels=scaled_boxes,
+            scaled_fb_boxes = scale_boxes_for_display(boxes_labels, frame_w, frame_h, fb_w, fb_h)
+            annotated_fb = annotate_monitor_frame(
+                fb_base,
+                boxes_with_labels=scaled_fb_boxes,
                 tripwire_segment=None,
                 tripwire_label="",
             )
-
-            # Primary: crystal-clear full-resolution H.264 fragmented MP4 stream via WebSocket
-            if self._preview_pusher.ws_streaming_active(cam_id):
-                encoder = self._get_or_create_fmp4_encoder(cam_id, dst_w, dst_h)
-                if encoder is not None:
-                    init_seg, frags = encoder.encode_frame(annotated, timestamp=now)
-                    if init_seg is not None or frags:
-                        self._preview_pusher.submit_fmp4(cam_id, init_seg, frags)
-                    if (now - self._last_snapshot_push.get(cam_id, 0.0)) >= 1.5:
-                        self._last_snapshot_push[cam_id] = now
-                        ok, snap_buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-                        if ok:
-                            self._preview_pusher.submit(cam_id, snap_buf.tobytes())
-                    return
-
-            # Fallback: sharper HTTP JPEG upload when PyAV/WebSocket endpoint is unavailable
-            fallback_img = annotated
-            max_fb_w = 720 if self._active_stream_count > 1 else 960
-            fb_quality = 68 if self._active_stream_count > 1 else 74
-            if dst_w > max_fb_w:
-                fb_scale = float(max_fb_w) / float(dst_w)
-                fallback_img = cv2.resize(
-                    annotated,
-                    (max_fb_w, max(1, int(round(dst_h * fb_scale)))),
-                    interpolation=cv2.INTER_AREA,
-                )
-            ok, buf = cv2.imencode(".jpg", fallback_img, [int(cv2.IMWRITE_JPEG_QUALITY), fb_quality])
+            ok, buf = cv2.imencode(".jpg", annotated_fb, [int(cv2.IMWRITE_JPEG_QUALITY), fb_quality])
             if ok:
                 self._preview_pusher.submit(cam_id, buf.tobytes())
         except Exception as exc:
