@@ -21,90 +21,16 @@ from edge.src.detector import DetectionBatch, PersonDetectorBackend, VexdetOnnxD
 from edge.src.vision_utils import compute_iou_matrix, enhance_low_light_bgr
 from edge.src.publisher import CloudEventPublisher
 from edge.src.reid import CrossingReIDMatcher
+from edge.src.stream_encoder import (
+    AsyncLiveStreamPusher as _AsyncFramePreviewPusher,
+    Fmp4H264Encoder,
+    compute_display_resolution,
+    scale_boxes_for_display,
+)
 from edge.src.tracker import IndependentCameraTracker
 from edge.src.tripwire import BidirectionalLineZone, CrossingEvent
 
 logger = logging.getLogger("workzone.edge")
-
-
-class _AsyncFramePreviewPusher:
-    """Non-blocking latest-frame HTTPS/HTTP Keep-Alive uploader for live dashboard previews."""
-
-    def __init__(self, api_endpoint: str, api_key: str) -> None:
-        parsed = urlparse(api_endpoint.rstrip("/"))
-        self._scheme = parsed.scheme.lower()
-        self._host = parsed.hostname or "localhost"
-        self._port = parsed.port or (443 if self._scheme == "https" else 80)
-        self._base_path = parsed.path.rstrip("/")
-        self._api_key = api_key
-        self._conn: Optional[http.client.HTTPConnection] = None
-        self._lock = threading.Lock()
-        self._event = threading.Event()
-        self._pending: Dict[str, bytes] = {}
-        self._stopped = False
-        self._thread = threading.Thread(target=self._run, name="preview-pusher", daemon=True)
-        self._thread.start()
-
-    def submit(self, cam_id: str, jpeg_bytes: bytes) -> None:
-        with self._lock:
-            self._pending[cam_id] = jpeg_bytes
-        self._event.set()
-
-    def stop(self) -> None:
-        self._stopped = True
-        self._event.set()
-
-    def _get_conn(self) -> http.client.HTTPConnection:
-        if self._conn is None:
-            if self._scheme == "https":
-                self._conn = http.client.HTTPSConnection(self._host, self._port, timeout=3.0)
-            else:
-                self._conn = http.client.HTTPConnection(self._host, self._port, timeout=3.0)
-        return self._conn
-
-    def _reset_conn(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
-            self._conn = None
-
-    def _post_one(self, cam_id: str, jpeg_bytes: bytes) -> None:
-        path = f"{self._base_path}/ingest/frame/{cam_id}"
-        headers = {
-            "Content-Type": "image/jpeg",
-            "X-Edge-Api-Key": self._api_key,
-            "Connection": "keep-alive",
-            "ngrok-skip-browser-warning": "true",
-        }
-        for attempt in range(2):
-            try:
-                conn = self._get_conn()
-                conn.request("POST", path, body=jpeg_bytes, headers=headers)
-                resp = conn.getresponse()
-                resp.read()  # Drain body so keep-alive socket stays reusable
-                return
-            except Exception as exc:
-                self._reset_conn()
-                if attempt == 1:
-                    logger.debug("[%s] Preview frame push error: %s", cam_id, exc)
-
-    def _run(self) -> None:
-        while not self._stopped:
-            self._event.wait(timeout=0.5)
-            self._event.clear()
-            while not self._stopped:
-                batch: List[Tuple[str, bytes]] = []
-                with self._lock:
-                    if self._pending:
-                        batch = list(self._pending.items())
-                        self._pending.clear()
-                if not batch:
-                    break
-                for cam_id, jpeg_bytes in batch:
-                    self._post_one(cam_id, jpeg_bytes)
-        self._reset_conn()
 
 
 class EdgePipelineProcessor:
@@ -137,6 +63,8 @@ class EdgePipelineProcessor:
         self.snapshots_dir.mkdir(parents=True, exist_ok=True)
         self.emitted_events: List[Dict[str, Any]] = []
         self._last_preview_push: Dict[str, float] = {}
+        self._last_snapshot_push: Dict[str, float] = {}
+        self._fmp4_encoders: Dict[str, Optional[Fmp4H264Encoder]] = {}
         self._overlay_lock = threading.Lock()
         self._latest_boxes_labels: Dict[str, List[Tuple[Tuple[float, ...], str]]] = {}
         self._preview_pusher: Optional[_AsyncFramePreviewPusher] = None
@@ -213,6 +141,25 @@ class EdgePipelineProcessor:
         self._push_preview_frame(packet.camera_id, packet.frame_bgr, boxes_labels, w, h)
         return emitted
 
+    def _get_or_create_fmp4_encoder(self, cam_id: str, dst_w: int, dst_h: int) -> Optional[Fmp4H264Encoder]:
+        if self._preview_pusher is None:
+            return None
+        reset_req = self._preview_pusher.consume_encoder_reset(cam_id)
+        existing = self._fmp4_encoders.get(cam_id)
+        if existing is not None and (reset_req or existing.width != dst_w or existing.height != dst_h):
+            existing.close()
+            self._fmp4_encoders[cam_id] = None
+            existing = None
+        if existing is None:
+            try:
+                cam_cfg = self.config.cameras.get(cam_id)
+                fps = int(round(cam_cfg.target_fps)) if cam_cfg is not None else 15
+                existing = Fmp4H264Encoder(width=dst_w, height=dst_h, fps=fps, bitrate_kbps=1500, gop_frames=18)
+                self._fmp4_encoders[cam_id] = existing
+            except ImportError:
+                return None
+        return existing
+
     def _push_preview_frame(
         self,
         cam_id: str,
@@ -221,7 +168,7 @@ class EdgePipelineProcessor:
         frame_w: int,
         frame_h: int,
     ) -> None:
-        """Best-effort push of annotated live frame to EC2 backend MJPEG hub."""
+        """Encode full-clarity annotated video to H.264 fMP4 WebSocket (or JPEG HTTP fallback)."""
         if self._preview_pusher is None:
             return
         now = time.time()
@@ -231,19 +178,13 @@ class EdgePipelineProcessor:
         try:
             from edge.src.vision_utils import annotate_monitor_frame
 
-            target_bgr = frame_bgr
-            scaled_boxes = boxes_labels
-            if frame_w > 640:
-                scale = 640.0 / float(frame_w)
-                target_bgr = cv2.resize(
-                    frame_bgr,
-                    (640, max(1, int(round(frame_h * scale)))),
-                    interpolation=cv2.INTER_AREA,
-                )
-                scaled_boxes = [
-                    ((b[0] * scale, b[1] * scale, b[2] * scale, b[3] * scale), lbl)
-                    for b, lbl in boxes_labels
-                ]
+            dst_w, dst_h = compute_display_resolution(frame_w, frame_h)
+            target_bgr = (
+                cv2.resize(frame_bgr, (dst_w, dst_h), interpolation=cv2.INTER_LINEAR)
+                if (dst_w != frame_w or dst_h != frame_h)
+                else frame_bgr
+            )
+            scaled_boxes = scale_boxes_for_display(boxes_labels, frame_w, frame_h, dst_w, dst_h)
             visible_bgr = enhance_low_light_bgr(target_bgr)
             annotated = annotate_monitor_frame(
                 visible_bgr,
@@ -251,7 +192,31 @@ class EdgePipelineProcessor:
                 tripwire_segment=None,
                 tripwire_label="",
             )
-            ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 62])
+
+            # Primary: crystal-clear full-resolution H.264 fragmented MP4 stream via WebSocket
+            if self._preview_pusher.ws_streaming_active(cam_id):
+                encoder = self._get_or_create_fmp4_encoder(cam_id, dst_w, dst_h)
+                if encoder is not None:
+                    init_seg, frags = encoder.encode_frame(annotated, timestamp=now)
+                    if init_seg is not None or frags:
+                        self._preview_pusher.submit_fmp4(cam_id, init_seg, frags)
+                    if (now - self._last_snapshot_push.get(cam_id, 0.0)) >= 1.5:
+                        self._last_snapshot_push[cam_id] = now
+                        ok, snap_buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                        if ok:
+                            self._preview_pusher.submit(cam_id, snap_buf.tobytes())
+                    return
+
+            # Fallback: sharper HTTP JPEG upload when PyAV/WebSocket endpoint is unavailable
+            fallback_img = annotated
+            if dst_w > 960:
+                fb_scale = 960.0 / float(dst_w)
+                fallback_img = cv2.resize(
+                    annotated,
+                    (960, max(1, int(round(dst_h * fb_scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            ok, buf = cv2.imencode(".jpg", fallback_img, [int(cv2.IMWRITE_JPEG_QUALITY), 74])
             if ok:
                 self._preview_pusher.submit(cam_id, buf.tobytes())
         except Exception as exc:
@@ -378,6 +343,10 @@ class EdgePipelineProcessor:
         finally:
             for _, stream in streams:
                 stream.stop()
+            for enc in self._fmp4_encoders.values():
+                if enc is not None:
+                    enc.close()
+            self._fmp4_encoders.clear()
             if self._preview_pusher is not None:
                 self._preview_pusher.stop()
             self.publisher.flush_pending()

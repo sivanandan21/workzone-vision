@@ -202,3 +202,44 @@ def test_rejects_non_human_slivers_and_stale_overlay_ghosts(tmp_path) -> None:
     assert len(out2) == 1
     assert out2[0][0][0] == pytest.approx(500.0)
     queue.close()
+
+
+def test_lut_tensor_prep_and_fmp4_encoder() -> None:
+    from edge.src.detector import IMAGENET_MEAN, IMAGENET_STD
+    from edge.src.stream_encoder import Fmp4H264Encoder, compute_display_resolution, scale_boxes_for_display
+
+    det = VexdetOnnxDetector.__new__(VexdetOnnxDetector)
+    det._input_hw = (64, 64)
+    lut_table = ((np.arange(256, dtype=np.float32)[:, None] / 255.0 - IMAGENET_MEAN) / IMAGENET_STD).astype(np.float32)
+    det._channel_luts = (
+        np.ascontiguousarray(lut_table[:, 0]),
+        np.ascontiguousarray(lut_table[:, 1]),
+        np.ascontiguousarray(lut_table[:, 2]),
+    )
+    sample = np.random.default_rng(7).integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+    expected = np.transpose((sample.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD, (2, 0, 1))[None, ...]
+    actual = det._prepare_tensor(sample)
+    assert np.allclose(actual, expected, atol=1e-6)
+
+    assert compute_display_resolution(960, 1080) == (1440, 1080)
+    assert compute_display_resolution(1280, 720) == (1280, 720)
+    scaled = scale_boxes_for_display([((100.0, 200.0, 300.0, 500.0), "Person 1")], 960, 1080, 1440, 1080)
+    assert scaled[0][0] == pytest.approx((150.0, 200.0, 450.0, 500.0))
+
+    try:
+        import av  # noqa: F401
+    except ImportError:
+        return
+
+    enc = Fmp4H264Encoder(width=320, height=240, fps=15, bitrate_kbps=600, gop_frames=6)
+    img = np.full((240, 320, 3), 90, dtype=np.uint8)
+    init_found = False
+    frags_found = 0
+    for idx in range(5):
+        init_seg, frags = enc.encode_frame(img, timestamp=100.0 + idx * 0.066)
+        if init_seg:
+            init_found = True
+        frags_found += len(frags)
+    enc.close()
+    assert init_found
+    assert frags_found >= 4

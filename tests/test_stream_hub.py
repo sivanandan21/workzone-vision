@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import cv2
 import numpy as np
 
@@ -43,3 +44,29 @@ def test_live_stream_hub_standby_and_push() -> None:
 
     chunk = next(hub.mjpeg_generator("cam_1", fps=10.0))
     assert b"--frame\r\nContent-Type: image/jpeg" in chunk
+
+
+def test_live_stream_hub_fmp4_init_gop_and_async_subscribe() -> None:
+    hub = LiveStreamHub(stale_after_seconds=5.0)
+    loop = asyncio.new_event_loop()
+    try:
+        hub.push_fmp4_init("cam_1", b"ftyp+moov")
+        hub.push_fmp4_fragment("cam_1", b"kf1", is_keyframe=True)
+        hub.push_fmp4_fragment("cam_1", b"delta1", is_keyframe=False)
+
+        st = hub.get_status()["cam_1"]
+        assert st["live"] is True
+        assert st["fmp4_ready"] is True
+        assert st["frames_received"] == 2
+
+        init_bytes, gop, q = hub.subscribe_fmp4("cam_1", loop)
+        assert init_bytes == b"ftyp+moov"
+        assert gop == [b"\x02kf1", b"\x03delta1"]
+
+        # New keyframe trims previous GOP and broadcasts live over listener queue
+        hub.push_fmp4_fragment("cam_1", b"kf2", is_keyframe=True)
+        loop.run_until_complete(asyncio.sleep(0))
+        assert q.get_nowait() == b"\x02kf2"
+        hub.unsubscribe_fmp4("cam_1", loop, q)
+    finally:
+        loop.close()

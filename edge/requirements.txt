@@ -6,3 +6,5 @@ scipy>=1.11.0
 pydantic>=2.7.0
 pyyaml>=6.0.1
 paho-mqtt>=2.1.0
+av>=13.0.0
+websockets>=13.0

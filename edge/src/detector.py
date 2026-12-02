@@ -75,6 +75,13 @@ class VexdetOnnxDetector:
         self._input_name = "input"
         self._input_hw: Tuple[int, int] = config.input_size
         self.active_providers: List[str] = []
+        # Precompute per-channel uint8 -> normalized float32 LUTs for zero-allocation tensor prep
+        lut_table = ((np.arange(256, dtype=np.float32)[:, None] / 255.0 - IMAGENET_MEAN) / IMAGENET_STD).astype(np.float32)
+        self._channel_luts: Tuple[np.ndarray, np.ndarray, np.ndarray] = (
+            np.ascontiguousarray(lut_table[:, 0]),
+            np.ascontiguousarray(lut_table[:, 1]),
+            np.ascontiguousarray(lut_table[:, 2]),
+        )
 
         onnx_file = Path(config.onnx_path)
         if not onnx_file.is_file():
@@ -144,10 +151,16 @@ class VexdetOnnxDetector:
             resized = cv2.resize(frame_rgb, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
         else:
             resized = frame_rgb
-        arr = resized.astype(np.float32) / 255.0
-        arr = (arr - IMAGENET_MEAN) / IMAGENET_STD
-        nchw = np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32)
-        return np.ascontiguousarray(nchw)
+        luts = getattr(self, "_channel_luts", None)
+        if luts is None:
+            arr = resized.astype(np.float32) / 255.0
+            arr = (arr - IMAGENET_MEAN) / IMAGENET_STD
+            return np.ascontiguousarray(np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32))
+        nchw = np.empty((1, 3, in_h, in_w), dtype=np.float32)
+        nchw[0, 0] = luts[0][resized[:, :, 0]]
+        nchw[0, 1] = luts[1][resized[:, :, 1]]
+        nchw[0, 2] = luts[2][resized[:, :, 2]]
+        return nchw
 
     def _decode_onnx_outputs(
         self,

@@ -3,11 +3,10 @@ import { FileText, RefreshCw, Shield } from 'lucide-react';
 import {
   downloadReport,
   fetchStreamStatus,
-  getStreamMjpegUrl,
-  getStreamSnapshotUrl,
   type ReportExportOptions,
   type StreamStatusResponse,
 } from './api/client';
+import { LiveCameraPlayer } from './components/LiveCameraPlayer';
 import { ReportDownloadModal } from './components/ReportDownloadModal';
 import type { AuthSession } from './types/workzone';
 
@@ -65,13 +64,6 @@ export function App() {
     setStreamVersion(Date.now());
     void pollStatus();
   };
-
-  const cam1Src = liveFeed
-    ? `${getStreamMjpegUrl('cam_1')}?v=${streamVersion}`
-    : `${getStreamSnapshotUrl('cam_1')}?v=${streamVersion}`;
-  const cam2Src = liveFeed
-    ? `${getStreamMjpegUrl('cam_2')}?v=${streamVersion}`
-    : `${getStreamSnapshotUrl('cam_2')}?v=${streamVersion}`;
 
   const renderBadge = (camId: 'cam_1' | 'cam_2') => {
     if (!liveFeed) {
@@ -169,11 +161,13 @@ export function App() {
                 </span>
                 {renderBadge('cam_1')}
               </div>
-              <div className="aspect-[16/10] w-full bg-[#0c121e]">
-                <img
-                  src={cam1Src}
+              <div className="aspect-[4/3] w-full bg-[#0c121e]">
+                <LiveCameraPlayer
+                  camId="cam_1"
                   alt="Camera 1 (Room 1 Main Entry/Exit)"
-                  className="h-full w-full object-contain"
+                  liveFeed={liveFeed}
+                  streamVersion={streamVersion}
+                  fmp4Ready={streamStatus.cam_1?.fmp4_ready}
                 />
               </div>
             </div>
@@ -186,11 +180,13 @@ export function App() {
                 </span>
                 {renderBadge('cam_2')}
               </div>
-              <div className="aspect-[16/10] w-full bg-[#0c121e]">
-                <img
-                  src={cam2Src}
+              <div className="aspect-[4/3] w-full bg-[#0c121e]">
+                <LiveCameraPlayer
+                  camId="cam_2"
                   alt="Camera 2 (Room 2 Connecting Door)"
-                  className="h-full w-full object-contain"
+                  liveFeed={liveFeed}
+                  streamVersion={streamVersion}
+                  fmp4Ready={streamStatus.cam_2?.fmp4_ready}
                 />
               </div>
             </div>

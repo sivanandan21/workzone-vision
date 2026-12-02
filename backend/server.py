@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import hmac
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ import sys
 import tempfile
 from typing import Any, Dict, Optional
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -116,6 +117,61 @@ async def ingest_live_frame(camera_id: str, request: Request) -> Dict[str, str]:
     if jpeg_bytes:
         stream_hub.push_jpeg(camera_id, jpeg_bytes)
     return {"status": "ok", "camera_id": camera_id}
+
+
+def _verify_ws_edge_key(websocket: WebSocket) -> bool:
+    if not EDGE_INGEST_API_KEY:
+        return True
+    provided = websocket.headers.get("x-edge-api-key") or websocket.query_params.get("api_key", "")
+    return hmac.compare_digest(provided, EDGE_INGEST_API_KEY)
+
+
+@app.websocket("/ingest/ws/{camera_id}")
+async def ingest_live_video_ws(websocket: WebSocket, camera_id: str) -> None:
+    if not _verify_ws_edge_key(websocket):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    try:
+        while True:
+            packet = await websocket.receive_bytes()
+            if len(packet) < 2:
+                continue
+            kind = packet[0]
+            payload = packet[1:]
+            if kind == 1:
+                stream_hub.push_fmp4_init(camera_id, payload)
+            elif kind == 2:
+                stream_hub.push_fmp4_fragment(camera_id, payload, is_keyframe=True)
+            elif kind == 3:
+                stream_hub.push_fmp4_fragment(camera_id, payload, is_keyframe=False)
+            elif kind == 4:
+                stream_hub.push_jpeg(camera_id, payload)
+    except WebSocketDisconnect:
+        return
+
+
+@app.websocket("/api/streams/{camera_id}/ws")
+async def stream_camera_ws(websocket: WebSocket, camera_id: str) -> None:
+    await websocket.accept()
+    loop = asyncio.get_running_loop()
+    init_bytes, gop_packets, queue = stream_hub.subscribe_fmp4(camera_id, loop)
+    try:
+        if init_bytes:
+            await websocket.send_bytes(b"\x01" + init_bytes)
+            for gop_pkt in gop_packets:
+                await websocket.send_bytes(gop_pkt)
+        while True:
+            try:
+                packet = await asyncio.wait_for(queue.get(), timeout=15.0)
+                await websocket.send_bytes(packet)
+            except asyncio.TimeoutError:
+                # Lightweight keepalive ping frame so Nginx/Caddy idle timeouts never drop socket
+                await websocket.send_bytes(b"\x00")
+    except (WebSocketDisconnect, Exception):
+        return
+    finally:
+        stream_hub.unsubscribe_fmp4(camera_id, loop, queue)
 
 
 @app.get("/api/streams/status")

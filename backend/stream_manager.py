@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
-from typing import Any, Dict, Iterator, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 import cv2
 import numpy as np
 
@@ -58,6 +59,10 @@ class LiveStreamHub:
         self._stale_after_seconds = stale_after_seconds
         self._frames: Dict[str, Tuple[bytes, float, int]] = {}
         self._standby_cache: Dict[str, bytes] = {}
+        self._fmp4_init: Dict[str, bytes] = {}
+        self._fmp4_gop: Dict[str, List[bytes]] = {}
+        self._fmp4_stats: Dict[str, Tuple[float, int]] = {}
+        self._fmp4_listeners: Dict[str, Set[Tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
 
     def push_jpeg(self, camera_id: str, jpeg_bytes: bytes) -> None:
         with self._cond:
@@ -65,20 +70,109 @@ class LiveStreamHub:
             self._frames[camera_id] = (jpeg_bytes, time.time(), prev_seq + 1)
             self._cond.notify_all()
 
+    @staticmethod
+    def _enqueue_ws_packet(queue: asyncio.Queue, packet: bytes) -> None:
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            queue.put_nowait(packet)
+        except asyncio.QueueFull:
+            pass
+
+    def _broadcast_fmp4(self, camera_id: str, packet: bytes) -> None:
+        listeners = self._fmp4_listeners.get(camera_id)
+        if not listeners:
+            return
+        for loop, queue in list(listeners):
+            try:
+                loop.call_soon_threadsafe(self._enqueue_ws_packet, queue, packet)
+            except RuntimeError:
+                pass
+
+    def push_fmp4_init(self, camera_id: str, init_bytes: bytes) -> None:
+        if not init_bytes:
+            return
+        packet = b"\x01" + init_bytes
+        with self._cond:
+            self._fmp4_init[camera_id] = init_bytes
+            self._fmp4_gop[camera_id] = []
+            self._broadcast_fmp4(camera_id, packet)
+
+    def push_fmp4_fragment(self, camera_id: str, frag_bytes: bytes, is_keyframe: bool) -> None:
+        if not frag_bytes:
+            return
+        packet = (b"\x02" if is_keyframe else b"\x03") + frag_bytes
+        now = time.time()
+        with self._cond:
+            prev_seq = self._fmp4_stats[camera_id][1] if camera_id in self._fmp4_stats else 0
+            self._fmp4_stats[camera_id] = (now, prev_seq + 1)
+            if is_keyframe or camera_id not in self._fmp4_gop:
+                self._fmp4_gop[camera_id] = [packet]
+            else:
+                gop = self._fmp4_gop[camera_id]
+                if len(gop) < 90:
+                    gop.append(packet)
+            self._broadcast_fmp4(camera_id, packet)
+
+    def subscribe_fmp4(
+        self,
+        camera_id: str,
+        loop: asyncio.AbstractEventLoop,
+    ) -> Tuple[Optional[bytes], List[bytes], asyncio.Queue]:
+        queue: asyncio.Queue = asyncio.Queue(maxsize=90)
+        with self._cond:
+            init_bytes = self._fmp4_init.get(camera_id)
+            gop_packets = list(self._fmp4_gop.get(camera_id, []))
+            self._fmp4_listeners.setdefault(camera_id, set()).add((loop, queue))
+        return init_bytes, gop_packets, queue
+
+    def unsubscribe_fmp4(
+        self,
+        camera_id: str,
+        loop: asyncio.AbstractEventLoop,
+        queue: asyncio.Queue,
+    ) -> None:
+        with self._cond:
+            listeners = self._fmp4_listeners.get(camera_id)
+            if listeners:
+                listeners.discard((loop, queue))
+
     def get_status(self) -> Dict[str, Dict[str, Any]]:
         now = time.time()
         status: Dict[str, Dict[str, Any]] = {}
-        with self._lock:
+        with self._cond:
             for cid in ("cam_1", "cam_2"):
                 entry = self._frames.get(cid)
-                if entry is None:
-                    status[cid] = {"live": False, "frames_received": 0, "last_frame_age_sec": None}
-                else:
-                    age = max(0.0, now - entry[1])
+                fmp4_stat = self._fmp4_stats.get(cid)
+                jpeg_age = max(0.0, now - entry[1]) if entry is not None else None
+                fmp4_age = max(0.0, now - fmp4_stat[0]) if fmp4_stat is not None else None
+                ages = [a for a in (jpeg_age, fmp4_age) if a is not None]
+                if not ages:
                     status[cid] = {
-                        "live": age < self._stale_after_seconds,
-                        "frames_received": entry[2],
-                        "last_frame_age_sec": round(age, 2),
+                        "live": False,
+                        "frames_received": 0,
+                        "last_frame_age_sec": None,
+                        "fmp4_ready": False,
+                    }
+                else:
+                    min_age = min(ages)
+                    total_frames = max(
+                        entry[2] if entry is not None else 0,
+                        fmp4_stat[1] if fmp4_stat is not None else 0,
+                    )
+                    fmp4_ready = bool(
+                        self._fmp4_init.get(cid)
+                        and fmp4_age is not None
+                        and fmp4_age < self._stale_after_seconds
+                    )
+                    status[cid] = {
+                        "live": min_age < self._stale_after_seconds,
+                        "frames_received": total_frames,
+                        "last_frame_age_sec": round(min_age, 2),
+                        "fmp4_ready": fmp4_ready,
                     }
         return status
 

@@ -175,6 +175,7 @@ export interface CameraStreamInfo {
   live: boolean;
   frames_received: number;
   last_frame_age_sec: number | null;
+  fmp4_ready?: boolean;
 }
 
 export type StreamStatusResponse = Record<'cam_1' | 'cam_2', CameraStreamInfo>;
@@ -191,6 +192,15 @@ export function getStreamMjpegUrl(cameraId: string): string {
 
 export function getStreamSnapshotUrl(cameraId: string): string {
   return API_BASE ? `${API_BASE}/api/streams/${cameraId}/snapshot` : `/api/streams/${cameraId}/snapshot`;
+}
+
+export function getStreamWsUrl(cameraId: string): string {
+  if (API_BASE && (API_BASE.startsWith('http://') || API_BASE.startsWith('https://'))) {
+    const wsBase = API_BASE.replace(/^http:/, 'ws:').replace(/^https:/, 'wss:').replace(/\/+$/, '');
+    return `${wsBase}/api/streams/${cameraId}/ws`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/api/streams/${cameraId}/ws`;
 }
 
 export function resolveSnapshotUrl(urlOrKey?: string | null): string | null {
