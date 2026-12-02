@@ -196,6 +196,7 @@ class EdgePipelineProcessor:
 
             ws_active = self._preview_pusher.ws_streaming_active(cam_id)
             visible_base = enhance_low_light_bgr(frame_bgr)
+            live_ts_label = datetime.fromtimestamp(now).strftime("%d %b %Y  %I:%M:%S %p")
             target_height = 2160 if (ws_active and cam_id not in self._no_4k_fallback) else None
             dst_w, dst_h = compute_display_resolution(frame_w, frame_h, target_height=target_height)
 
@@ -220,6 +221,7 @@ class EdgePipelineProcessor:
                             boxes_with_labels=scaled_boxes,
                             tripwire_segment=None,
                             tripwire_label="",
+                            timestamp_label=live_ts_label,
                         )
                         init_seg, frags = encoder.encode_frame(annotated, timestamp=now)
                         if init_seg is not None or frags:
@@ -253,6 +255,7 @@ class EdgePipelineProcessor:
                 boxes_with_labels=scaled_fb_boxes,
                 tripwire_segment=None,
                 tripwire_label="",
+                timestamp_label=live_ts_label,
             )
             ok, buf = cv2.imencode(".jpg", annotated_fb, [int(cv2.IMWRITE_JPEG_QUALITY), fb_quality])
             if ok:

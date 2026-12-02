@@ -207,6 +207,7 @@ def test_rejects_non_human_slivers_and_stale_overlay_ghosts(tmp_path) -> None:
 def test_lut_tensor_prep_and_fmp4_encoder() -> None:
     from edge.src.detector import IMAGENET_MEAN, IMAGENET_STD
     from edge.src.stream_encoder import Fmp4H264Encoder, compute_display_resolution, scale_boxes_for_display
+    from edge.src.vision_utils import annotate_monitor_frame
 
     det = VexdetOnnxDetector.__new__(VexdetOnnxDetector)
     det._input_hw = (64, 64)
@@ -226,6 +227,15 @@ def test_lut_tensor_prep_and_fmp4_encoder() -> None:
     assert compute_display_resolution(1280, 720) == (1280, 720)
     scaled = scale_boxes_for_display([((100.0, 200.0, 300.0, 500.0), "Person 1")], 960, 1080, 1440, 1080)
     assert scaled[0][0] == pytest.approx((150.0, 200.0, 450.0, 500.0))
+
+    hud_img = annotate_monitor_frame(
+        np.full((480, 640, 3), 200, dtype=np.uint8),
+        boxes_with_labels=[],
+        timestamp_label="02 Dec 2026  05:00:00 PM",
+    )
+    # Dark HUD banner covers top-right edge and renders crisp bright clock digits
+    assert float(hud_img[2, 635].mean()) < 60.0
+    assert bool(np.any(hud_img[2:24, 430:] > 220))
 
     try:
         import av  # noqa: F401

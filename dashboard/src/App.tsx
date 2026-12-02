@@ -27,6 +27,22 @@ export function App() {
   const [reportModalOpen, setReportModalOpen] = useState<boolean>(false);
   const [reportError, setReportError] = useState<string | null>(null);
   const [fullscreenCam, setFullscreenCam] = useState<'cam_1' | 'cam_2' | null>(null);
+  const [nowDate, setNowDate] = useState<Date>(() => new Date());
+
+  useEffect(() => {
+    const clockTimer = setInterval(() => setNowDate(new Date()), 1000);
+    return () => clearInterval(clockTimer);
+  }, []);
+
+  const formattedNow = nowDate.toLocaleString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+  });
   const camRefs = useRef<Record<'cam_1' | 'cam_2', HTMLDivElement | null>>({
     cam_1: null,
     cam_2: null,
@@ -155,6 +171,12 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-3">
+            <span
+              data-testid="live-clock"
+              className="hidden rounded border border-[#253047] bg-[#101726] px-2.5 py-1 font-mono text-[11px] text-slate-300 sm:inline-block"
+            >
+              {formattedNow}
+            </span>
             <button
               type="button"
               onClick={() => {
@@ -225,6 +247,11 @@ export function App() {
                   <div className="flex items-center justify-between border-b border-[#253047] bg-[#192234] px-3.5 py-2">
                     <span className="text-xs font-medium text-slate-200">{cam.title}</span>
                     <div className="flex items-center gap-2">
+                      {isFs && (
+                        <span className="rounded bg-[#0f1624] px-2 py-0.5 font-mono text-[11px] text-slate-200">
+                          {formattedNow}
+                        </span>
+                      )}
                       {renderBadge(cam.id)}
                       <button
                         type="button"

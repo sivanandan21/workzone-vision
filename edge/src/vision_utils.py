@@ -200,8 +200,9 @@ def annotate_monitor_frame(
     boxes_with_labels: List[Tuple[Tuple[float, float, float, float], str]],
     tripwire_segment: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
     tripwire_label: str = "tripwire",
+    timestamp_label: Optional[str] = None,
 ) -> np.ndarray:
-    """Draw green bounding boxes with green badge labels and optional blue doorway tripwire."""
+    """Draw green bounding boxes, optional doorway tripwire, and live timestamp HUD."""
     canvas = frame_bgr.copy()
 
     if tripwire_segment is not None:
@@ -252,6 +253,28 @@ def annotate_monitor_frame(
             font_scale,
             (15, 35, 15),
             font_thick,
+            cv2.LINE_AA,
+        )
+
+    if timestamp_label:
+        # Cover DVR's drifted OSD zone in top-right with exact local wall-clock date/time
+        ts_font = round(0.56 * scale, 2)
+        ts_thick = max(1, int(round(1.5 * scale)))
+        (tw, th), tb = cv2.getTextSize(timestamp_label, cv2.FONT_HERSHEY_SIMPLEX, ts_font, ts_thick)
+        hud_x1 = max(0, min(int(canvas.shape[1] * 0.69), canvas.shape[1] - tw - pad_x * 3))
+        hud_x2 = canvas.shape[1]
+        hud_y2 = max(int(canvas.shape[0] * 0.048), th + tb + pad_y * 2)
+        cv2.rectangle(canvas, (hud_x1, 0), (hud_x2, hud_y2), (16, 23, 36), -1)
+        text_x = max(hud_x1 + pad_x, canvas.shape[1] - tw - pad_x * 2)
+        text_y = max(th + 2, (hud_y2 + th) // 2 - 1)
+        cv2.putText(
+            canvas,
+            timestamp_label,
+            (text_x, text_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            ts_font,
+            (240, 245, 255),
+            ts_thick,
             cv2.LINE_AA,
         )
 
