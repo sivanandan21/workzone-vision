@@ -6,6 +6,7 @@ import argparse
 from datetime import datetime, timezone
 import http.client
 import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -449,7 +450,8 @@ def run_edge_service(
         cfg.cloud.api_key = api_key
     if onnx_path:
         cfg.vexdet.onnx_path = onnx_path
-    if all_people:
+    env_all_people = os.environ.get("EDGE_ALL_PEOPLE", "").strip().lower() in ("1", "true", "yes")
+    if all_people or env_all_people:
         cfg.reid.strict_target_mode = False
         cfg.reid.allow_unknown_fallback = True
 

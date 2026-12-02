@@ -24,6 +24,17 @@ NGROK_TOKEN=$(grep -E '^NGROK_AUTHTOKEN=' "$ENV_FILE" | tail -n 1 | cut -d'=' -f
 NGROK_DOMAIN_VAL=$(grep -E '^NGROK_DOMAIN=' "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d '\r' | sed -E 's|^https?://||; s|/.*$||; s/[[:space:]]//g' || true)
 
 COMPOSE_PROFILES=()
+EXTRA_COMPOSE_ARGS=()
+ENABLE_CLOUD_EDGE_VAL=$(grep -E '^ENABLE_CLOUD_EDGE=' "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d '\r' | tr '[:upper:]' '[:lower:]' || true)
+if [ "$ENABLE_CLOUD_EDGE_VAL" = "true" ] || [ "$ENABLE_CLOUD_EDGE_VAL" = "1" ]; then
+    COMPOSE_PROFILES+=(--profile live-cameras)
+    if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
+        EXTRA_COMPOSE_ARGS+=(-f deploy/docker-compose.gpu.yml)
+        echo "NVIDIA GPU detected on EC2: enabling CUDA workzone-edge container."
+    else
+        echo "Cloud edge enabled on CPU (for real-time dual-camera RFDETRLarge, use GPU EC2 such as g4dn.xlarge)."
+    fi
+fi
 if [ -n "$NGROK_TOKEN" ]; then
     if [ -n "$NGROK_DOMAIN_VAL" ]; then
         cat <<EOF > "$NGROK_CFG"
@@ -48,7 +59,7 @@ EOF
 fi
 
 echo "=== Deploying WorkZone Vision (PostgreSQL + Backend + Dashboard) ==="
-docker compose -p workzone-vision --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "${COMPOSE_PROFILES[@]}" up -d --build --remove-orphans
+docker compose -p workzone-vision --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "${EXTRA_COMPOSE_ARGS[@]}" "${COMPOSE_PROFILES[@]}" up -d --build --remove-orphans
 
 echo "Waiting for health check at http://127.0.0.1/api/health ..."
 for i in $(seq 1 30); do

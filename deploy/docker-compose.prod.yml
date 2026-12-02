@@ -87,13 +87,15 @@ services:
         condition: service_healthy
     environment:
       WORKZONE_TRANSPORT: https
-      WORKZONE_CONFIG_PATH: /app/configs/system_config.yaml
+      WORKZONE_CONFIG_PATH: ${WORKZONE_CONFIG_PATH:-/app/configs/cam4_room_config.yaml}
       AWS_API_ENDPOINT: http://backend:8000
       AWS_API_KEY: ${EDGE_INGEST_API_KEY:-}
       VEXDET_ONNX_PATH: ${VEXDET_ONNX_PATH:-/app/models/vexdet.onnx}
-      CAM_1_SOURCE: ${CAM_1_SOURCE:-rtsp://admin:password@192.168.1.101:554/stream1}
-      CAM_2_SOURCE: ${CAM_2_SOURCE:-rtsp://admin:password@192.168.1.102:554/stream1}
-      STRICT_TARGET_MODE: ${STRICT_TARGET_MODE:-true}
+      CAM_1_SOURCE: ${CAM_1_SOURCE:-rtsp://admin:PASSWORD@192.168.1.33:554/mode=real&idc=4&ids=1}
+      CAM_2_SOURCE: ${CAM_2_SOURCE:-rtsp://admin:PASSWORD@192.168.1.33:554/mode=real&idc=6&ids=1}
+      STRICT_TARGET_MODE: ${STRICT_TARGET_MODE:-false}
+      ALLOW_UNKNOWN_FALLBACK: ${ALLOW_UNKNOWN_FALLBACK:-true}
+      EDGE_ALL_PEOPLE: ${EDGE_ALL_PEOPLE:-true}
     volumes:
       - workzone_edge_outbox:/app/edge/data
       - /opt/workzone-vision/models:/app/models:ro

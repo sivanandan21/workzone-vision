@@ -107,6 +107,11 @@ class VexdetOnnxDetector:
         import os
         import onnxruntime as ort
 
+        if hasattr(ort, "preload_dlls"):
+            try:
+                ort.preload_dlls()
+            except Exception:
+                pass
         available = ort.get_available_providers()
         providers: List[str] = []
         if "CUDAExecutionProvider" in available:
