@@ -312,3 +312,30 @@ def test_simultaneous_dual_camera_processing_and_config(tmp_path) -> None:
     assert proc._latest_boxes_labels["cam_1"][0][0][0] == pytest.approx(50.0, abs=10.0)
     assert proc._latest_boxes_labels["cam_2"][0][0][0] == pytest.approx(200.0, abs=10.0)
     queue.close()
+
+
+def test_rtsp_ffmpeg_options_scoped_to_rtsp_streams(monkeypatch) -> None:
+    import os
+    from edge.src import capture
+
+    seen_opts = []
+
+    class _DummyCap:
+        def isOpened(self) -> bool:
+            return False
+
+    def _fake_cap(*args, **kwargs):
+        seen_opts.append((args, os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")))
+        return _DummyCap()
+
+    monkeypatch.delenv("OPENCV_FFMPEG_CAPTURE_OPTIONS", raising=False)
+    monkeypatch.setattr(capture.cv2, "VideoCapture", _fake_cap)
+
+    capture._open_video_capture("rtsp://admin:pass@192.168.1.33:554/stream", prefer_ffmpeg=True)
+    assert seen_opts[-1][1] is not None and "fflags;nobuffer" in seen_opts[-1][1]
+    assert "OPENCV_FFMPEG_CAPTURE_OPTIONS" not in os.environ
+
+    monkeypatch.setenv("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|fflags;nobuffer")
+    capture._open_video_capture("/tmp/sim_cam1.mp4", prefer_ffmpeg=False)
+    assert seen_opts[-1][1] is None
+    assert os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS") == "rtsp_transport;tcp|fflags;nobuffer"

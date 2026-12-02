@@ -11,12 +11,33 @@ from typing import Optional, Union
 import cv2
 import numpy as np
 
-# Prefer low-latency TCP transport without FFmpeg demuxer buffering for real-time CCTV RTSP streams
-os.environ.setdefault(
-    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0|reorder_queue_size;0",
-)
 logger = logging.getLogger("workzone.capture")
+
+_RTSP_FFMPEG_OPTIONS = (
+    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0|reorder_queue_size;0"
+)
+_FFMPEG_ENV_LOCK = threading.Lock()
+
+
+def _open_video_capture(source: Union[str, int], prefer_ffmpeg: bool = False) -> cv2.VideoCapture:
+    """Open VideoCapture with low-latency FFmpeg flags scoped strictly to RTSP URLs."""
+    is_rtsp = isinstance(source, str) and source.strip().lower().startswith("rtsp")
+    with _FFMPEG_ENV_LOCK:
+        prev_opts = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
+        try:
+            if is_rtsp:
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = _RTSP_FFMPEG_OPTIONS
+            else:
+                # Never apply RTSP nobuffer/low_delay to local files (skips initial keyframe on Linux FFmpeg)
+                os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+            if prefer_ffmpeg and isinstance(source, str):
+                return cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+            return cv2.VideoCapture(source)
+        finally:
+            if prev_opts is None:
+                os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+            else:
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = prev_opts
 
 
 @dataclass
@@ -101,7 +122,7 @@ class LatestFrameStream:
         cap: Optional[cv2.VideoCapture] = None
         while self._running:
             if cap is None or not cap.isOpened():
-                cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG) if isinstance(self.source, str) else cv2.VideoCapture(self.source)
+                cap = _open_video_capture(self.source, prefer_ffmpeg=True)
                 if not cap.isOpened():
                     logger.warning("[%s] Unable to open source '%s'; retrying in %.1fs", self.camera_id, self.source, self.reconnect_delay_sec)
                     time.sleep(self.reconnect_delay_sec)
@@ -138,7 +159,7 @@ class SequentialVideoReader:
     def __init__(self, camera_id: str, video_path: str) -> None:
         self.camera_id = camera_id
         self.video_path = video_path
-        self._cap = cv2.VideoCapture(video_path)
+        self._cap = _open_video_capture(video_path, prefer_ffmpeg=False)
         if not self._cap.isOpened():
             raise FileNotFoundError(f"Unable to open video source '{video_path}' for {camera_id}")
         self.fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 15.0)
