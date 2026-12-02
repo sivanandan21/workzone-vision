@@ -243,3 +243,61 @@ def test_lut_tensor_prep_and_fmp4_encoder() -> None:
     enc.close()
     assert init_found
     assert frags_found >= 4
+
+
+def test_simultaneous_dual_camera_processing_and_config(tmp_path) -> None:
+    import threading
+    from edge.src.capture import FramePacket
+    from edge.src.config import load_system_config
+
+    room_cfg = load_system_config("configs/cam4_room_config.yaml")
+    assert "idc=4" in room_cfg.cameras["cam_1"].source
+    assert "idc=6" in room_cfg.cameras["cam_2"].source
+    assert room_cfg.cameras["cam_2"].target_fps >= 15.0
+
+    class _MockDualDetector:
+        def detect(self, frame_bgr: np.ndarray) -> DetectionBatch:
+            # Distinguishes cam_1 (mean ~60) vs cam_2 (mean ~180)
+            is_cam1 = float(frame_bgr.mean()) < 120.0
+            box = [[50.0, 40.0, 120.0, 200.0]] if is_cam1 else [[200.0, 50.0, 290.0, 220.0]]
+            return DetectionBatch(
+                boxes_xyxy=np.array(box, dtype=np.float32),
+                scores=np.array([0.91], dtype=np.float32),
+                class_ids=np.array([1], dtype=np.int32),
+                class_names=["person"],
+            )
+
+    cfg = SystemConfig(
+        cameras={
+            "cam_1": CameraConfig(id="cam_1", name="Cam 1", room="IN_ROOM_1", source="none"),
+            "cam_2": CameraConfig(id="cam_2", name="Cam 2", room="IN_ROOM_2", source="none"),
+        },
+    )
+    cfg.cloud.local_state_db_path = str(tmp_path / "dual_q.db")
+    cfg.cloud.snapshots_dir = str(tmp_path / "dual_snaps")
+    queue = OfflineEventQueue(cfg.cloud.local_state_db_path)
+    pub = CloudEventPublisher(cfg.cloud, queue)
+    proc = EdgePipelineProcessor(cfg, detector=_MockDualDetector(), publisher=pub)
+
+    errors = []
+
+    def _run_cam(cam_id: str, fill_val: int) -> None:
+        try:
+            frame = np.full((240, 320, 3), fill_val, dtype=np.uint8)
+            for i in range(6):
+                pkt = FramePacket(camera_id=cam_id, frame_bgr=frame, timestamp_epoch=1000.0 + i * 0.05, frame_seq=i)
+                proc.process_frame(pkt)
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run_cam, args=("cam_1", 60))
+    t2 = threading.Thread(target=_run_cam, args=("cam_2", 180))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert not errors
+    assert proc._latest_boxes_labels["cam_1"][0][0][0] == pytest.approx(50.0, abs=10.0)
+    assert proc._latest_boxes_labels["cam_2"][0][0][0] == pytest.approx(200.0, abs=10.0)
+    queue.close()

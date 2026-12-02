@@ -215,12 +215,13 @@ class AsyncLiveStreamPusher:
         self._api_key = api_key
 
         self._lock = threading.Lock()
-        self._event = threading.Event()
         self._stopped = False
 
-        # Fallback HTTP latest-frame JPEG queue
-        self._conn: Optional[http.client.HTTPConnection] = None
+        # Fallback per-camera HTTP latest-frame JPEG queue & persistent Keep-Alive connections
+        self._conns: Dict[str, Optional[http.client.HTTPConnection]] = {}
         self._pending_jpeg: Dict[str, bytes] = {}
+        self._http_events: Dict[str, threading.Event] = {}
+        self._http_threads: Dict[str, threading.Thread] = {}
 
         # Primary ordered WebSocket fMP4 state per camera
         self._ws_connect = _ws_connect_fn()
@@ -232,9 +233,6 @@ class AsyncLiveStreamPusher:
         self._ws_disabled_until: Dict[str, float] = {}
         self._ws_connected: Dict[str, bool] = {}
         self._encoder_reset_needed: Dict[str, bool] = {}
-
-        self._http_thread = threading.Thread(target=self._run_http_loop, name="preview-http-pusher", daemon=True)
-        self._http_thread.start()
 
     def ws_streaming_active(self, cam_id: str) -> bool:
         """Return True when PyAV + websockets H.264 WS upload should be used for this camera."""
@@ -259,6 +257,15 @@ class AsyncLiveStreamPusher:
         self._ws_threads[cam_id] = t
         t.start()
 
+    def _ensure_http_worker(self, cam_id: str) -> None:
+        if cam_id in self._http_threads:
+            return
+        evt = threading.Event()
+        self._http_events[cam_id] = evt
+        t = threading.Thread(target=self._run_http_camera, args=(cam_id,), name=f"http-video-{cam_id}", daemon=True)
+        self._http_threads[cam_id] = t
+        t.start()
+
     def submit(self, cam_id: str, jpeg_bytes: bytes) -> None:
         """Queue latest JPEG either over HTTP fallback or inline via WebSocket snapshot packet."""
         if self.ws_streaming_active(cam_id):
@@ -271,8 +278,9 @@ class AsyncLiveStreamPusher:
                         self._ws_events[cam_id].set()
                     return
         with self._lock:
+            self._ensure_http_worker(cam_id)
             self._pending_jpeg[cam_id] = jpeg_bytes
-        self._event.set()
+            self._http_events[cam_id].set()
 
     def submit_fmp4(
         self,
@@ -309,9 +317,8 @@ class AsyncLiveStreamPusher:
 
     def stop(self) -> None:
         self._stopped = True
-        self._event.set()
         with self._lock:
-            evts = list(self._ws_events.values())
+            evts = list(self._ws_events.values()) + list(self._http_events.values())
         for e in evts:
             e.set()
 
@@ -367,21 +374,23 @@ class AsyncLiveStreamPusher:
                     logger.debug("[%s] WebSocket stream reconnect (%s)", cam_id, exc)
                     time.sleep(1.0)
 
-    def _get_conn(self) -> http.client.HTTPConnection:
-        if self._conn is None:
+    def _get_conn(self, cam_id: str) -> http.client.HTTPConnection:
+        conn = self._conns.get(cam_id)
+        if conn is None:
             if self._scheme == "https":
-                self._conn = http.client.HTTPSConnection(self._host, self._port, timeout=3.0)
+                conn = http.client.HTTPSConnection(self._host, self._port, timeout=3.0)
             else:
-                self._conn = http.client.HTTPConnection(self._host, self._port, timeout=3.0)
-        return self._conn
+                conn = http.client.HTTPConnection(self._host, self._port, timeout=3.0)
+            self._conns[cam_id] = conn
+        return conn
 
-    def _reset_conn(self) -> None:
-        if self._conn is not None:
+    def _reset_conn(self, cam_id: str) -> None:
+        conn = self._conns.pop(cam_id, None)
+        if conn is not None:
             try:
-                self._conn.close()
+                conn.close()
             except Exception:
                 pass
-            self._conn = None
 
     def _post_one(self, cam_id: str, jpeg_bytes: bytes) -> None:
         path = f"{self._base_path}/ingest/frame/{cam_id}"
@@ -393,28 +402,26 @@ class AsyncLiveStreamPusher:
         }
         for attempt in range(2):
             try:
-                conn = self._get_conn()
+                conn = self._get_conn(cam_id)
                 conn.request("POST", path, body=jpeg_bytes, headers=headers)
                 resp = conn.getresponse()
                 resp.read()
                 return
             except Exception as exc:
-                self._reset_conn()
+                self._reset_conn(cam_id)
                 if attempt == 1:
                     logger.debug("[%s] Preview frame push error: %s", cam_id, exc)
 
-    def _run_http_loop(self) -> None:
+    def _run_http_camera(self, cam_id: str) -> None:
+        evt = self._http_events[cam_id]
         while not self._stopped:
-            self._event.wait(timeout=0.5)
-            self._event.clear()
+            evt.wait(timeout=0.5)
+            evt.clear()
             while not self._stopped:
-                batch: List[Tuple[str, bytes]] = []
+                jpeg_bytes: Optional[bytes] = None
                 with self._lock:
-                    if self._pending_jpeg:
-                        batch = list(self._pending_jpeg.items())
-                        self._pending_jpeg.clear()
-                if not batch:
+                    jpeg_bytes = self._pending_jpeg.pop(cam_id, None)
+                if jpeg_bytes is None:
                     break
-                for cam_id, jpeg_bytes in batch:
-                    self._post_one(cam_id, jpeg_bytes)
-        self._reset_conn()
+                self._post_one(cam_id, jpeg_bytes)
+        self._reset_conn(cam_id)

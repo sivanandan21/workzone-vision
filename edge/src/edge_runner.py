@@ -66,6 +66,15 @@ class EdgePipelineProcessor:
         self._last_snapshot_push: Dict[str, float] = {}
         self._fmp4_encoders: Dict[str, Optional[Fmp4H264Encoder]] = {}
         self._overlay_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._active_stream_count = max(
+            1,
+            sum(
+                1
+                for c in config.cameras.values()
+                if c.source and c.source.strip().lower() != "none"
+            ),
+        )
         self._latest_boxes_labels: Dict[str, List[Tuple[Tuple[float, ...], str]]] = {}
         self._preview_pusher: Optional[_AsyncFramePreviewPusher] = None
         if config.cloud.transport.lower() == "https" and config.cloud.api_endpoint:
@@ -85,7 +94,8 @@ class EdgePipelineProcessor:
         tracked_arr_list = []
         for obj in tracked:
             key = (cam_id, obj.track_id)
-            pid_tuple = self.reid._track_to_person.get(key)
+            with self._state_lock:
+                pid_tuple = self.reid._track_to_person.get(key)
             label = f"S-{pid_tuple[0]}" if pid_tuple else f"Person {obj.track_id}"
             arr = np.asarray(obj.box_xyxy, dtype=np.float32)
             fresh_boxes.append((tuple(arr.tolist()), label))
@@ -120,14 +130,17 @@ class EdgePipelineProcessor:
         crossings = self.tripwires[cam_id].update(tracked, w, h, packet.timestamp_epoch)
 
         emitted: List[Dict[str, Any]] = []
-        for crossing in crossings:
-            payload = self._handle_crossing(crossing, iso_timestamp_override)
-            if payload is not None:
-                emitted.append(payload)
-                self.emitted_events.append(payload)
-
-        if not crossings and self.publisher.queue.pending_count() > 0:
-            self.publisher.flush_pending()
+        if crossings:
+            with self._state_lock:
+                for crossing in crossings:
+                    payload = self._handle_crossing(crossing, iso_timestamp_override)
+                    if payload is not None:
+                        emitted.append(payload)
+                        self.emitted_events.append(payload)
+        else:
+            with self._state_lock:
+                if self.publisher.queue.pending_count() > 0:
+                    self.publisher.flush_pending()
 
         boxes_labels = self._compute_overlay_boxes(cam_id, tracked, batch)
         with self._overlay_lock:
@@ -154,7 +167,8 @@ class EdgePipelineProcessor:
             try:
                 cam_cfg = self.config.cameras.get(cam_id)
                 fps = int(round(cam_cfg.target_fps)) if cam_cfg is not None else 15
-                existing = Fmp4H264Encoder(width=dst_w, height=dst_h, fps=fps, bitrate_kbps=1500, gop_frames=18)
+                bitrate = 1050 if self._active_stream_count > 1 else 1500
+                existing = Fmp4H264Encoder(width=dst_w, height=dst_h, fps=fps, bitrate_kbps=bitrate, gop_frames=18)
                 self._fmp4_encoders[cam_id] = existing
             except ImportError:
                 return None
@@ -209,14 +223,16 @@ class EdgePipelineProcessor:
 
             # Fallback: sharper HTTP JPEG upload when PyAV/WebSocket endpoint is unavailable
             fallback_img = annotated
-            if dst_w > 960:
-                fb_scale = 960.0 / float(dst_w)
+            max_fb_w = 720 if self._active_stream_count > 1 else 960
+            fb_quality = 68 if self._active_stream_count > 1 else 74
+            if dst_w > max_fb_w:
+                fb_scale = float(max_fb_w) / float(dst_w)
                 fallback_img = cv2.resize(
                     annotated,
-                    (960, max(1, int(round(dst_h * fb_scale)))),
+                    (max_fb_w, max(1, int(round(dst_h * fb_scale)))),
                     interpolation=cv2.INTER_AREA,
                 )
-            ok, buf = cv2.imencode(".jpg", fallback_img, [int(cv2.IMWRITE_JPEG_QUALITY), 74])
+            ok, buf = cv2.imencode(".jpg", fallback_img, [int(cv2.IMWRITE_JPEG_QUALITY), fb_quality])
             if ok:
                 self._preview_pusher.submit(cam_id, buf.tobytes())
         except Exception as exc:
@@ -304,43 +320,64 @@ class EdgePipelineProcessor:
         return list(self.emitted_events)
 
     def run_live_rtsp(self, stop_after_seconds: Optional[float] = None) -> None:
-        """Run decoupled AI detection thread + smooth 15 FPS RTSP live preview loop."""
+        """Run simultaneous per-camera lockstep detection + H.264/JPEG live streaming loops."""
         cam1_cfg = self.config.cameras["cam_1"]
         cam2_cfg = self.config.cameras["cam_2"]
         streams = [("cam_1", LatestFrameStream("cam_1", cam1_cfg.source).start())]
         if cam2_cfg.source and cam2_cfg.source.strip().lower() != "none":
             streams.append(("cam_2", LatestFrameStream("cam_2", cam2_cfg.source).start()))
+        self._active_stream_count = max(1, len(streams))
 
-        # Run lockstep detection -> box drawing on the exact same latest frame, then upload async
-        seq_seen = {"cam_1": -1, "cam_2": -1}
-        last_push = {"cam_1": 0.0, "cam_2": 0.0}
+        stop_evt = threading.Event()
         min_interval = {
             "cam_1": 1.0 / max(cam1_cfg.target_fps, 1.0),
             "cam_2": 1.0 / max(cam2_cfg.target_fps, 1.0),
         }
-        t_start = time.time()
 
+        def _camera_worker(cid: str, stream: LatestFrameStream) -> None:
+            seq_seen = -1
+            last_push = 0.0
+            interval = min_interval.get(cid, 0.05)
+            while not stop_evt.is_set():
+                now = time.time()
+                if (now - last_push) < interval:
+                    time.sleep(0.004)
+                    continue
+                pkt = stream.read_latest(seq_seen)
+                if pkt is not None:
+                    seq_seen = pkt.frame_seq
+                    last_push = now
+                    try:
+                        self.process_frame(pkt)
+                    except Exception:
+                        logger.exception("[%s] Live inference error (continuing)", cid)
+                else:
+                    time.sleep(0.004)
+
+        workers = [
+            threading.Thread(
+                target=_camera_worker,
+                args=(cid, stream),
+                name=f"workzone-cam-{cid}",
+                daemon=True,
+            )
+            for cid, stream in streams
+        ]
+        for w in workers:
+            w.start()
+
+        t_start = time.time()
         try:
-            while True:
+            while not stop_evt.is_set():
                 if stop_after_seconds is not None and (time.time() - t_start) >= stop_after_seconds:
                     break
-                progressed = False
-                now = time.time()
-                for cid, stream in streams:
-                    if (now - last_push[cid]) < min_interval[cid]:
-                        continue
-                    pkt = stream.read_latest(seq_seen[cid])
-                    if pkt is not None:
-                        seq_seen[cid] = pkt.frame_seq
-                        last_push[cid] = now
-                        try:
-                            self.process_frame(pkt)
-                        except Exception:
-                            logger.exception("[%s] Live inference error (continuing)", cid)
-                        progressed = True
-                if not progressed:
-                    time.sleep(0.005)
+                time.sleep(0.1)
+        except KeyboardInterrupt:
+            pass
         finally:
+            stop_evt.set()
+            for w in workers:
+                w.join(timeout=2.0)
             for _, stream in streams:
                 stream.stop()
             for enc in self._fmp4_encoders.values():
@@ -349,7 +386,8 @@ class EdgePipelineProcessor:
             self._fmp4_encoders.clear()
             if self._preview_pusher is not None:
                 self._preview_pusher.stop()
-            self.publisher.flush_pending()
+            with self._state_lock:
+                self.publisher.flush_pending()
 
 
 def test_camera_connections(cfg: SystemConfig, push_preview: bool = True) -> bool:

@@ -34,10 +34,10 @@ cameras:
 
   cam_2:
     id: "cam_2"
-    name: "Room 2 - Connecting Door"
+    name: "Room 2 - Workspace (CAM 6)"
     room: "IN_ROOM_2"
-    source: "none"
-    target_fps: 15.0
+    source: "rtsp://admin:PASSWORD@192.168.1.33:554/mode=real&idc=6&ids=1"
+    target_fps: 20.0
     tripwire:
       normalized: true
       p1: [0.20, 0.45]

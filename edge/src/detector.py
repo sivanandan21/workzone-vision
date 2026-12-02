@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 import cv2
 import numpy as np
@@ -75,6 +76,7 @@ class VexdetOnnxDetector:
         self._input_name = "input"
         self._input_hw: Tuple[int, int] = config.input_size
         self.active_providers: List[str] = []
+        self._infer_lock = threading.Lock()
         # Precompute per-channel uint8 -> normalized float32 LUTs for zero-allocation tensor prep
         lut_table = ((np.arange(256, dtype=np.float32)[:, None] / 255.0 - IMAGENET_MEAN) / IMAGENET_STD).astype(np.float32)
         self._channel_luts: Tuple[np.ndarray, np.ndarray, np.ndarray] = (
@@ -274,7 +276,8 @@ class VexdetOnnxDetector:
         orig_w: int,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[str]]:
         if self._rfdetr_predictor is not None:
-            raw_dets = self._rfdetr_predictor.predict(frame_rgb, threshold=self.config.confidence_threshold)
+            with self._infer_lock:
+                raw_dets = self._rfdetr_predictor.predict(frame_rgb, threshold=self.config.confidence_threshold)
             boxes = np.asarray(raw_dets.xyxy, dtype=np.float32)
             scores = np.asarray(raw_dets.confidence, dtype=np.float32)
             cids = np.asarray(raw_dets.class_id, dtype=np.int32)
@@ -294,7 +297,12 @@ class VexdetOnnxDetector:
             )
 
         tensor = self._prepare_tensor(frame_rgb)
-        outputs = self._ort_session.run(None, {self._input_name: tensor})
+        lock = getattr(self, "_infer_lock", None)
+        if lock is not None:
+            with lock:
+                outputs = self._ort_session.run(None, {self._input_name: tensor})
+        else:
+            outputs = self._ort_session.run(None, {self._input_name: tensor})
         return self._decode_onnx_outputs(outputs, orig_h, orig_w)
 
     def detect(self, frame_bgr: np.ndarray) -> DetectionBatch:
