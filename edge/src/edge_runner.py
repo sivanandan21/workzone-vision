@@ -137,7 +137,6 @@ class EdgePipelineProcessor:
         self.snapshots_dir.mkdir(parents=True, exist_ok=True)
         self.emitted_events: List[Dict[str, Any]] = []
         self._last_preview_push: Dict[str, float] = {}
-        self._held_boxes: Dict[str, List[Tuple[np.ndarray, str, float]]] = {}
         self._overlay_lock = threading.Lock()
         self._latest_boxes_labels: Dict[str, List[Tuple[Tuple[float, ...], str]]] = {}
         self._preview_pusher: Optional[_AsyncFramePreviewPusher] = None
@@ -153,15 +152,15 @@ class EdgePipelineProcessor:
         tracked: list,
         batch: DetectionBatch,
     ) -> List[Tuple[Tuple[float, ...], str]]:
-        """Build per-frame green bounding boxes with 1.5s per-person spatial holdover."""
-        fresh_boxes: List[Tuple[np.ndarray, str]] = []
+        """Build frame-exact green bounding boxes without stale trailing holdover."""
+        fresh_boxes: List[Tuple[Tuple[float, ...], str]] = []
         tracked_arr_list = []
         for obj in tracked:
             key = (cam_id, obj.track_id)
             pid_tuple = self.reid._track_to_person.get(key)
             label = f"S-{pid_tuple[0]}" if pid_tuple else f"Person {obj.track_id}"
             arr = np.asarray(obj.box_xyxy, dtype=np.float32)
-            fresh_boxes.append((arr, label))
+            fresh_boxes.append((tuple(arr.tolist()), label))
             tracked_arr_list.append(arr)
 
         if len(batch) > 0:
@@ -173,30 +172,10 @@ class EdgePipelineProcessor:
             for idx in range(len(batch)):
                 if float(max_ious[idx]) < 0.30:
                     conf = float(batch.scores[idx])
-                    fresh_boxes.append((np.asarray(batch.boxes_xyxy[idx], dtype=np.float32), f"Person {conf:.0%}"))
+                    arr = np.asarray(batch.boxes_xyxy[idx], dtype=np.float32)
+                    fresh_boxes.append((tuple(arr.tolist()), f"Person {conf:.0%}"))
 
-        now_hold = time.time()
-        next_held: List[Tuple[np.ndarray, str, float]] = [
-            (arr, lbl, now_hold) for arr, lbl in fresh_boxes
-        ]
-        prev_held = [
-            (hb, hlbl, hts)
-            for hb, hlbl, hts in self._held_boxes.get(cam_id, [])
-            if (now_hold - hts) <= 2.0
-        ]
-        if prev_held:
-            if fresh_boxes:
-                prev_mat = np.asarray([hb for hb, _, _ in prev_held], dtype=np.float32)
-                fresh_mat = np.asarray([fb for fb, _ in fresh_boxes], dtype=np.float32)
-                max_overlap = compute_iou_matrix(prev_mat, fresh_mat).max(axis=1)
-            else:
-                max_overlap = np.zeros((len(prev_held),), dtype=np.float32)
-            for i, (hb, hlbl, hts) in enumerate(prev_held):
-                if float(max_overlap[i]) < 0.25:
-                    next_held.append((hb, hlbl, hts))
-
-        self._held_boxes[cam_id] = next_held
-        return [(tuple(arr.tolist()), lbl) for arr, lbl, _ in next_held]
+        return fresh_boxes
 
     def _run_inference_step(
         self,
@@ -246,27 +225,33 @@ class EdgePipelineProcessor:
         if self._preview_pusher is None:
             return
         now = time.time()
-        if (now - self._last_preview_push.get(cam_id, 0.0)) < 0.06:
+        if (now - self._last_preview_push.get(cam_id, 0.0)) < 0.03:
             return
         self._last_preview_push[cam_id] = now
         try:
             from edge.src.vision_utils import annotate_monitor_frame
 
-            visible_bgr = enhance_low_light_bgr(frame_bgr)
-            annotated = annotate_monitor_frame(
-                visible_bgr,
-                boxes_with_labels=boxes_labels,
-                tripwire_segment=None,
-                tripwire_label="",
-            )
+            target_bgr = frame_bgr
+            scaled_boxes = boxes_labels
             if frame_w > 640:
                 scale = 640.0 / float(frame_w)
-                annotated = cv2.resize(
-                    annotated,
+                target_bgr = cv2.resize(
+                    frame_bgr,
                     (640, max(1, int(round(frame_h * scale)))),
                     interpolation=cv2.INTER_AREA,
                 )
-            ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
+                scaled_boxes = [
+                    ((b[0] * scale, b[1] * scale, b[2] * scale, b[3] * scale), lbl)
+                    for b, lbl in boxes_labels
+                ]
+            visible_bgr = enhance_low_light_bgr(target_bgr)
+            annotated = annotate_monitor_frame(
+                visible_bgr,
+                boxes_with_labels=scaled_boxes,
+                tripwire_segment=None,
+                tripwire_label="",
+            )
+            ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 62])
             if ok:
                 self._preview_pusher.submit(cam_id, buf.tobytes())
         except Exception as exc:
@@ -361,28 +346,8 @@ class EdgePipelineProcessor:
         if cam2_cfg.source and cam2_cfg.source.strip().lower() != "none":
             streams.append(("cam_2", LatestFrameStream("cam_2", cam2_cfg.source).start()))
 
-        ai_stopped = threading.Event()
-        ai_seq_seen = {"cam_1": -1, "cam_2": -1}
-
-        def _ai_loop() -> None:
-            while not ai_stopped.is_set():
-                did_work = False
-                for cid, stream in streams:
-                    pkt = stream.read_latest(ai_seq_seen[cid])
-                    if pkt is not None:
-                        ai_seq_seen[cid] = pkt.frame_seq
-                        try:
-                            self._run_inference_step(pkt)
-                        except Exception:
-                            logger.exception("[%s] Inference error (continuing)", cid)
-                        did_work = True
-                if not did_work:
-                    time.sleep(0.01)
-
-        ai_thread = threading.Thread(target=_ai_loop, name="workzone-ai-worker", daemon=True)
-        ai_thread.start()
-
-        preview_seq_seen = {"cam_1": -1, "cam_2": -1}
+        # Run lockstep detection -> box drawing on the exact same latest frame, then upload async
+        seq_seen = {"cam_1": -1, "cam_2": -1}
         last_push = {"cam_1": 0.0, "cam_2": 0.0}
         min_interval = {
             "cam_1": 1.0 / max(cam1_cfg.target_fps, 1.0),
@@ -399,20 +364,18 @@ class EdgePipelineProcessor:
                 for cid, stream in streams:
                     if (now - last_push[cid]) < min_interval[cid]:
                         continue
-                    pkt = stream.read_latest(preview_seq_seen[cid])
+                    pkt = stream.read_latest(seq_seen[cid])
                     if pkt is not None:
-                        preview_seq_seen[cid] = pkt.frame_seq
+                        seq_seen[cid] = pkt.frame_seq
                         last_push[cid] = now
-                        with self._overlay_lock:
-                            boxes = list(self._latest_boxes_labels.get(cid, []))
-                        h, w = pkt.frame_bgr.shape[:2]
-                        self._push_preview_frame(cid, pkt.frame_bgr, boxes, w, h)
+                        try:
+                            self.process_frame(pkt)
+                        except Exception:
+                            logger.exception("[%s] Live inference error (continuing)", cid)
                         progressed = True
                 if not progressed:
-                    time.sleep(0.01)
+                    time.sleep(0.005)
         finally:
-            ai_stopped.set()
-            ai_thread.join(timeout=2.0)
             for _, stream in streams:
                 stream.stop()
             if self._preview_pusher is not None:

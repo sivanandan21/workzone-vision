@@ -11,8 +11,11 @@ from typing import Optional, Union
 import cv2
 import numpy as np
 
-# Prefer TCP transport for reliable IP CCTV RTSP streams
-os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+# Prefer low-latency TCP transport without FFmpeg demuxer buffering for real-time CCTV RTSP streams
+os.environ.setdefault(
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0|reorder_queue_size;0",
+)
 logger = logging.getLogger("workzone.capture")
 
 

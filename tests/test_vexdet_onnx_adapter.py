@@ -6,8 +6,12 @@ import cv2
 import numpy as np
 import pytest
 
-from edge.src.config import VexdetEdgeConfig
-from edge.src.detector import VexdetOnnxDetector
+from edge.src.config import CameraConfig, SystemConfig, VexdetEdgeConfig
+from edge.src.detector import DetectionBatch, VexdetOnnxDetector
+from edge.src.edge_runner import EdgePipelineProcessor
+from edge.src.offline_queue import OfflineEventQueue
+from edge.src.publisher import CloudEventPublisher
+from edge.src.tracker import TrackedObject
 from edge.src.vision_utils import (
     compute_blur_score,
     deduplicate_detections,
@@ -125,3 +129,76 @@ def test_low_light_boost_and_wbf_fusion() -> None:
     assert float(f_boxes[0][0]) == pytest.approx(103.33, abs=0.2)
     assert f_cids.tolist() == [1]
     assert f_names == ["person"]
+
+
+def test_rejects_non_human_slivers_and_stale_overlay_ghosts(tmp_path) -> None:
+    coco_det = VexdetOnnxDetector.__new__(VexdetOnnxDetector)
+    coco_det.config = VexdetEdgeConfig(model_name="RFDETRLarge", confidence_threshold=0.52)
+    coco_det.coco_person_class_id = 1
+    coco_det.class_id_to_name = {}
+
+    # Box 0: low-confidence object (0.34); Box 1: tiny 10x12 sliver; Box 2: flat 320x20 strip; Box 3: valid person
+    raw_boxes = np.array(
+        [
+            [
+                [0.10, 0.30, 0.09, 0.14],   # valid size but score ~0.34 < 0.52 -> reject
+                [0.50, 0.50, 0.01, 0.011],  # 9.6 x 11.9 px -> too small on 960x1080 -> reject
+                [0.50, 0.70, 0.33, 0.019],  # 317 x 20 px aspect > 4.5 -> flat non-human -> reject
+                [0.75, 0.48, 0.09, 0.15],   # 86 x 162 px score ~0.95 -> keep
+            ]
+        ],
+        dtype=np.float32,
+    )
+    raw_logits = np.full((1, 4, 91), -5.0, dtype=np.float32)
+    raw_logits[0, 0, 1] = -0.66   # sigmoid(-0.66) ~= 0.34
+    raw_logits[0, 1, 1] = 3.0     # tiny
+    raw_logits[0, 2, 1] = 3.0     # ultra flat
+    raw_logits[0, 3, 1] = 3.0     # valid human
+
+    boxes, scores, cids, names = coco_det._decode_onnx_outputs([raw_boxes, raw_logits], orig_h=1080, orig_w=960)
+    assert len(boxes) == 1
+    assert cids.tolist() == [1]
+    assert names == ["person"]
+    assert float(scores[0]) > 0.90
+
+    # Verify _compute_overlay_boxes returns ONLY current positions without ghost trailing boxes
+    cfg = SystemConfig(
+        cameras={
+            "cam_1": CameraConfig(id="cam_1", name="Main", room="Room 1", source="none"),
+            "cam_2": CameraConfig(id="cam_2", name="Alt", room="Room 2", source="none"),
+        },
+    )
+    cfg.cloud.local_state_db_path = str(tmp_path / "q.db")
+    cfg.cloud.snapshots_dir = str(tmp_path / "snaps")
+    queue = OfflineEventQueue(cfg.cloud.local_state_db_path)
+    pub = CloudEventPublisher(cfg.cloud, queue)
+    proc = EdgePipelineProcessor(cfg, detector=coco_det, publisher=pub)
+
+    b1 = DetectionBatch(
+        boxes_xyxy=np.array([[100.0, 100.0, 180.0, 260.0]], dtype=np.float32),
+        scores=np.array([0.92], dtype=np.float32),
+        class_ids=np.array([1], dtype=np.int32),
+        class_names=["person"],
+    )
+    out1 = proc._compute_overlay_boxes(
+        "cam_1",
+        [TrackedObject("cam_1", 1, np.array([100.0, 100.0, 180.0, 260.0], dtype=np.float32), (140.0, 260.0), 0.92, "person")],
+        b1,
+    )
+    assert len(out1) == 1
+
+    # Person moved to x=500: old x=100 box must NOT remain as a ghost box
+    b2 = DetectionBatch(
+        boxes_xyxy=np.array([[500.0, 100.0, 580.0, 260.0]], dtype=np.float32),
+        scores=np.array([0.92], dtype=np.float32),
+        class_ids=np.array([1], dtype=np.int32),
+        class_names=["person"],
+    )
+    out2 = proc._compute_overlay_boxes(
+        "cam_1",
+        [TrackedObject("cam_1", 1, np.array([500.0, 100.0, 580.0, 260.0], dtype=np.float32), (540.0, 260.0), 0.92, "person")],
+        b2,
+    )
+    assert len(out2) == 1
+    assert out2[0][0][0] == pytest.approx(500.0)
+    queue.close()

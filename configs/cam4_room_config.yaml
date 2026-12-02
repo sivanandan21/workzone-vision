@@ -5,15 +5,15 @@ vexdet:
   model_name: "RFDETRLarge"
   target_classes:
     - "person"
-  confidence_threshold: 0.25
+  confidence_threshold: 0.52
   dedup_iou_threshold: 0.50
   blur_threshold: 100.0
   enable_clahe: true
   clahe_clip_limit: 2.5
   clahe_tile_grid: [8, 8]
   input_size: [704, 704]
-  enable_tta: true
-  low_light_threshold: 90.0
+  enable_tta: false
+  low_light_threshold: 85.0
   enable_low_light_fusion: true
 
 cameras:
@@ -22,7 +22,7 @@ cameras:
     name: "Room 1 - Main Entry/Exit (CAM 4)"
     room: "IN_ROOM_1"
     source: "rtsp://admin:PASSWORD@192.168.1.33:554/mode=real&idc=4&ids=1"
-    target_fps: 15.0
+    target_fps: 20.0
     tripwire:
       # Bottom-left entry aisle away from seated workstations so seated students don't trigger false exits
       normalized: true

@@ -74,6 +74,7 @@ class VexdetOnnxDetector:
         self._ort_session = None
         self._input_name = "input"
         self._input_hw: Tuple[int, int] = config.input_size
+        self.active_providers: List[str] = []
 
         onnx_file = Path(config.onnx_path)
         if not onnx_file.is_file():
@@ -88,14 +89,37 @@ class VexdetOnnxDetector:
         try:
             from rfdetr import RFDETRInference
             self._rfdetr_predictor = RFDETRInference(str(onnx_file))
+            self.active_providers = ["rfdetr"]
             return
         except ImportError:
             pass
 
+        import logging
+        import os
         import onnxruntime as ort
+
         available = ort.get_available_providers()
-        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in available else ["CPUExecutionProvider"]
-        self._ort_session = ort.InferenceSession(str(onnx_file), providers=providers)
+        providers: List[str] = []
+        if "CUDAExecutionProvider" in available:
+            providers.append("CUDAExecutionProvider")
+        if "DmlExecutionProvider" in available:
+            providers.append("DmlExecutionProvider")
+        providers.append("CPUExecutionProvider")
+
+        sess_options = ort.SessionOptions()
+        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if providers == ["CPUExecutionProvider"]:
+            # Hybrid CPUs degrade on excessive intra-op threads; cap for steadier transformer latency
+            sess_options.intra_op_num_threads = min(6, max(1, os.cpu_count() or 4))
+            sess_options.inter_op_num_threads = 1
+        elif "DmlExecutionProvider" in providers:
+            # DirectML requires disabled memory pattern and sequential execution for graph stability
+            sess_options.enable_mem_pattern = False
+            sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+
+        self._ort_session = ort.InferenceSession(str(onnx_file), sess_options=sess_options, providers=providers)
+        self.active_providers = list(self._ort_session.get_providers())
+        logging.getLogger(__name__).info("VEXDET ORT active providers: %s", self.active_providers)
         input_meta = self._ort_session.get_inputs()[0]
         self._input_name = input_meta.name
         shape = input_meta.shape
@@ -116,7 +140,10 @@ class VexdetOnnxDetector:
 
     def _prepare_tensor(self, frame_rgb: np.ndarray) -> np.ndarray:
         in_h, in_w = self._input_hw
-        resized = cv2.resize(frame_rgb, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
+        if frame_rgb.shape[0] != in_h or frame_rgb.shape[1] != in_w:
+            resized = cv2.resize(frame_rgb, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            resized = frame_rgb
         arr = resized.astype(np.float32) / 255.0
         arr = (arr - IMAGENET_MEAN) / IMAGENET_STD
         nchw = np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32)
@@ -198,7 +225,13 @@ class VexdetOnnxDetector:
                 x2 = float(np.clip(x2, 0.0, float(orig_w)))
                 y2 = float(np.clip(y2, 0.0, float(orig_h)))
 
-            if x2 - x1 < 4.0 or y2 - y1 < 8.0:
+            box_w = x2 - x1
+            box_h = y2 - y1
+            min_w = max(4.0, orig_w * 0.015) if orig_w >= 200 else 4.0
+            min_h = max(8.0, orig_h * 0.020) if orig_h >= 200 else 8.0
+            if box_w < min_w or box_h < min_h:
+                continue
+            if orig_h >= 200 and (box_w / max(box_h, 1.0)) > 4.5:
                 continue
 
             kept_boxes.append([x1, y1, x2, y2])
@@ -254,8 +287,13 @@ class VexdetOnnxDetector:
     def detect(self, frame_bgr: np.ndarray) -> DetectionBatch:
         """Run VEXDET RF-DETR ONNX detection with low-light boost and optional TTA/WBF fusion."""
         orig_h, orig_w = frame_bgr.shape[:2]
-        raw_luma = float(np.mean(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)))
-        frame_rgb, blur_score = self.preprocess_bgr(frame_bgr)
+        in_h, in_w = self._input_hw
+        if self._rfdetr_predictor is None and (orig_h > in_h or orig_w > in_w):
+            work_bgr = cv2.resize(frame_bgr, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            work_bgr = frame_bgr
+        raw_luma = float(np.mean(work_bgr[::4, ::4]))
+        frame_rgb, blur_score = self.preprocess_bgr(work_bgr)
 
         boxes, scores, cids, names = self._run_single_pass(frame_rgb, orig_h, orig_w)
 
@@ -264,7 +302,7 @@ class VexdetOnnxDetector:
             aux_rgb = np.ascontiguousarray(np.fliplr(frame_rgb))
             if is_low_light:
                 # Extra shadow-boosted flipped pass for low-light recall
-                raw_rgb = np.ascontiguousarray(np.fliplr(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)))
+                raw_rgb = np.ascontiguousarray(np.fliplr(cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)))
                 aux_rgb = enhance_cctv_frame(raw_rgb, clip_limit=max(4.5, float(self.config.clahe_clip_limit)), tile_grid=self.config.clahe_tile_grid)
 
             f_boxes, f_scores, f_cids, f_names = self._run_single_pass(aux_rgb, orig_h, orig_w)
