@@ -49,6 +49,9 @@ cameras:
 reid:
   strict_target_mode: false
   allow_unknown_fallback: true
+  auto_enroll_from_live: true
+  live_registry_db_path: "edge/data/live_identities.db"
+  live_crops_dir: "data/enrolled_students"
   appearance_match_threshold: 0.62
   cross_camera_window_seconds: 15
 

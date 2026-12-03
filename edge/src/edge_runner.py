@@ -99,7 +99,13 @@ class EdgePipelineProcessor:
             key = (cam_id, obj.track_id)
             with self._state_lock:
                 pid_tuple = self.reid._track_to_person.get(key)
-            label = f"S-{pid_tuple[0]}" if pid_tuple else f"Person {obj.track_id}"
+            if pid_tuple:
+                perm_name = self.reid.get_permanent_display_name(pid_tuple[0])
+                label = perm_name if perm_name else f"S-{pid_tuple[0]}"
+            elif self.reid.identity_store is not None:
+                label = "Learning..."
+            else:
+                label = f"Person {obj.track_id}"
             arr = np.asarray(obj.box_xyxy, dtype=np.float32)
             fresh_boxes.append((tuple(arr.tolist()), label))
             tracked_arr_list.append(arr)
@@ -114,7 +120,8 @@ class EdgePipelineProcessor:
                 if float(max_ious[idx]) < 0.30:
                     conf = float(batch.scores[idx])
                     arr = np.asarray(batch.boxes_xyxy[idx], dtype=np.float32)
-                    fresh_boxes.append((tuple(arr.tolist()), f"Person {conf:.0%}"))
+                    fb_lbl = "Learning..." if self.reid.identity_store is not None else f"Person {conf:.0%}"
+                    fresh_boxes.append((tuple(arr.tolist()), fb_lbl))
 
         return fresh_boxes
 
@@ -130,6 +137,15 @@ class EdgePipelineProcessor:
 
         batch = self.detector.detect(frame_bgr)
         tracked = self.trackers[cam_id].update(frame_bgr, batch)
+        live_face_boxes: List[Tuple[Tuple[float, ...], str]] = []
+        if self.reid.identity_store is not None:
+            with self._state_lock:
+                live_face_boxes, _ = self.reid.recognize_and_train_live_frame(
+                    cam_id,
+                    frame_bgr,
+                    tracked,
+                    timestamp_epoch=packet.timestamp_epoch,
+                )
         crossings = self.tripwires[cam_id].update(tracked, w, h, packet.timestamp_epoch)
 
         emitted: List[Dict[str, Any]] = []
@@ -146,7 +162,10 @@ class EdgePipelineProcessor:
                     self.publisher.flush_pending()
 
         boxes_labels = self._compute_overlay_boxes(cam_id, tracked, batch)
-        face_boxes_labels, boxes_labels = self.reid.detect_and_recognize_faces(frame_bgr, boxes_labels)
+        if self.reid.identity_store is not None:
+            face_boxes_labels = live_face_boxes
+        else:
+            face_boxes_labels, boxes_labels = self.reid.detect_and_recognize_faces(frame_bgr, boxes_labels)
         with self._overlay_lock:
             self._latest_boxes_labels[cam_id] = boxes_labels
             self._latest_face_boxes_labels[cam_id] = face_boxes_labels
@@ -429,6 +448,7 @@ class EdgePipelineProcessor:
                 self._preview_pusher.stop()
             with self._state_lock:
                 self.publisher.flush_pending()
+            self.reid.close()
 
 
 def test_camera_connections(cfg: SystemConfig, push_preview: bool = True) -> bool:

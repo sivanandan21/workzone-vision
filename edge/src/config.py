@@ -73,6 +73,9 @@ class ReIDConfig(BaseModel):
     face_detector_onnx: str = "models/face_detection_yunet_2023mar.onnx"
     face_recognizer_onnx: str = "models/face_recognition_sface_2021dec.onnx"
     appearance_reid_onnx: str = "models/reid_appearance.onnx"
+    auto_enroll_from_live: bool = False
+    live_registry_db_path: str = "edge/data/live_identities.db"
+    live_crops_dir: str = "data/enrolled_students"
     enrolled_students: Dict[str, EnrolledStudentProfileConfig] = Field(default_factory=dict)
 
 

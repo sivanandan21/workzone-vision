@@ -79,3 +79,87 @@ def test_general_mode_unknown_track_fallback() -> None:
     res = matcher.match_crossing("cam_2", unseen, "INWARD", 25.0)
     assert res.matched is True
     assert res.person_id == "UNKNOWN_TRACK"
+
+
+def test_live_auto_enroll_person_a_b_persists_across_restart(tmp_path) -> None:
+    from edge.src.identity_store import index_to_person_label
+
+    assert index_to_person_label(0) == ("PERSON_A", "Person A")
+    assert index_to_person_label(1) == ("PERSON_B", "Person B")
+    assert index_to_person_label(25) == ("PERSON_Z", "Person Z")
+    assert index_to_person_label(26) == ("PERSON_AA", "Person AA")
+
+    db_path = tmp_path / "live_identities.db"
+    crops_dir = tmp_path / "crops"
+    cfg = ReIDConfig(
+        strict_target_mode=False,
+        allow_unknown_fallback=True,
+        auto_enroll_from_live=True,
+        live_registry_db_path=str(db_path),
+        live_crops_dir=str(crops_dir),
+        face_match_threshold=0.42,
+    )
+
+    vec_a = np.zeros((128,), dtype=np.float32)
+    vec_a[0] = 1.0
+    vec_b = np.zeros((128,), dtype=np.float32)
+    vec_b[10] = 1.0
+
+    # Assign different synthetic face vectors per crop based on top-left corner marker pixel
+    def _attach_mock_face(matcher: CrossingReIDMatcher) -> None:
+        class _FD:
+            def setInputSize(self, sz):
+                self.sz = sz
+
+            def detect(self, img):
+                return 1, np.array([[12.0, 8.0, 24.0, 28.0, 0.91]], dtype=np.float32)
+
+        class _FR:
+            def alignCrop(self, img, face):
+                return img
+
+            def feature(self, aligned):
+                cy, cx = aligned.shape[0] // 2, aligned.shape[1] // 2
+                marker = int(aligned[cy, cx, 0])
+                out = np.zeros((1, 128), dtype=np.float32)
+                out[0, 0 if marker < 128 else 10] = 0.99
+                return out
+
+        matcher._face_detector = _FD()
+        matcher._face_recognizer = _FR()
+
+    def _make_frame_two_people(shirt_a, shirt_b, marker_left, marker_right):
+        frame = np.full((300, 500, 3), 50, dtype=np.uint8)
+        frame[40:260, 40:140] = shirt_a
+        frame[42:180, 42:138, 0] = marker_left
+        frame[40:260, 300:400] = shirt_b
+        frame[42:180, 302:398, 0] = marker_right
+        return frame
+
+    # Session 1: Person A (left) and Person B (right) trained live from CCTV frames
+    m1 = CrossingReIDMatcher(cfg)
+    _attach_mock_face(m1)
+    f1 = _make_frame_two_people((220, 40, 40), (40, 200, 40), marker_left=30, marker_right=210)
+    t_a = TrackedObject("cam_1", 1, np.array([40, 40, 140, 260], np.float32), (90.0, 260.0), 0.92, "person")
+    t_b = TrackedObject("cam_1", 2, np.array([300, 40, 400, 260], np.float32), (350.0, 260.0), 0.91, "person")
+
+    for step in range(3):
+        _, labels = m1.recognize_and_train_live_frame("cam_1", f1, [t_a, t_b], timestamp_epoch=100.0 + step)
+
+    assert labels[1] == "Person A"
+    assert labels[2] == "Person B"
+    m1.close()
+
+    # Session 2 (after full reload/restart): Person B moves to left wearing new shirt, Person A to right
+    m2 = CrossingReIDMatcher(cfg)
+    _attach_mock_face(m2)
+    f2 = _make_frame_two_people((30, 30, 230), (180, 180, 30), marker_left=210, marker_right=30)
+    t_b_new = TrackedObject("cam_2", 77, np.array([40, 40, 140, 260], np.float32), (90.0, 260.0), 0.90, "person")
+    t_a_new = TrackedObject("cam_2", 88, np.array([300, 40, 400, 260], np.float32), (350.0, 260.0), 0.93, "person")
+
+    _, labels_after_reload = m2.recognize_and_train_live_frame("cam_2", f2, [t_b_new, t_a_new], timestamp_epoch=99999.0)
+    assert labels_after_reload[77] == "Person B"
+    assert labels_after_reload[88] == "Person A"
+    assert len(m2.identity_store.list_records()) == 2
+    assert (crops_dir / "person_a").is_dir() and (crops_dir / "person_b").is_dir()
+    m2.close()

@@ -5,12 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import threading
-from typing import Dict, List, Optional, Sequence, Tuple
+import time
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from edge.src.config import ReIDConfig
+from edge.src.identity_store import PersistentIdentityRecord, PersistentIdentityStore
 from edge.src.tracker import TrackedObject
 
 
@@ -51,11 +53,42 @@ class CrossingReIDMatcher:
         self._track_to_person: Dict[Tuple[str, int], Tuple[str, float]] = {}
         self._room1_recent_gallery: Dict[str, Tuple[np.ndarray, float, str]] = {}
         self._live_face_gallery: List[Tuple[str, np.ndarray]] = []
+        self._pending_obs: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        self._last_app_refresh: Dict[Tuple[str, int], float] = {}
         self._next_anon_num = 1
         self._face_lock = threading.Lock()
+        self.identity_store: Optional[PersistentIdentityStore] = None
 
         self._load_optional_models()
         self._load_enrolled_profiles()
+        if self.config.auto_enroll_from_live and self.config.live_registry_db_path:
+            self.identity_store = PersistentIdentityStore(
+                db_path=self.config.live_registry_db_path,
+                crops_dir=self.config.live_crops_dir,
+            )
+            for rec in self.identity_store.list_records():
+                self._sync_profile_from_record(rec)
+
+    def _sync_profile_from_record(self, rec: PersistentIdentityRecord) -> None:
+        self._profiles[rec.person_id] = EnrolledProfile(
+            person_id=rec.person_id,
+            display_name=rec.display_name,
+            face_embeddings=list(rec.face_vectors),
+            appearance_embeddings=list(rec.appearance_vectors),
+            session_appearance=rec.appearance_vectors[-1] if rec.appearance_vectors else None,
+        )
+
+    def get_permanent_display_name(self, person_id: str) -> Optional[str]:
+        if self.identity_store is not None:
+            rec = self.identity_store.get_record(person_id)
+            if rec is not None:
+                return rec.display_name
+        prof = self._profiles.get(person_id)
+        return prof.display_name if prof is not None else None
+
+    def close(self) -> None:
+        if self.identity_store is not None:
+            self.identity_store.close()
 
     def _load_optional_models(self) -> None:
         fd_path = Path(self.config.face_detector_onnx)
@@ -168,6 +201,76 @@ class CrossingReIDMatcher:
             self._live_face_gallery.append((face_name, face_vec))
         return None, face_name, 1.0
 
+    def _extract_face_in_box(
+        self,
+        frame_bgr: np.ndarray,
+        box: Tuple[float, ...],
+    ) -> Optional[Tuple[Tuple[float, float, float, float], float, Optional[np.ndarray]]]:
+        """Detect and embed the sharpest visible face strictly inside a person box."""
+        if self._face_detector is None or frame_bgr is None or frame_bgr.size == 0:
+            return None
+        img_h, img_w = frame_bgr.shape[:2]
+        x1, y1, x2, y2 = [float(v) for v in box]
+        bw = max(1.0, x2 - x1)
+        bh = max(1.0, y2 - y1)
+        pad_x = max(8, int(round(bw * 0.12)))
+        ux1 = max(0, int(round(x1)) - pad_x)
+        uy1 = max(0, int(round(y1)) - 10)
+        ux2 = min(img_w, int(round(x2)) + pad_x)
+        uy2 = min(img_h, int(round(y1 + bh * 0.62)) + 8)
+        crop = frame_bgr[uy1:uy2, ux1:ux2]
+        if crop.size == 0 or crop.shape[0] < 24 or crop.shape[1] < 24:
+            return None
+
+        ch, cw = crop.shape[:2]
+        anamorphic_x = 1.5 if (img_w == 960 and img_h == 1080) else 1.0
+        up_scale = 2.0 if min(ch, cw) < 220 else 1.0
+        scale_x = up_scale * anamorphic_x
+        scale_y = up_scale
+        target_cw = max(2, int(round(cw * scale_x)))
+        target_ch = max(2, int(round(ch * scale_y)))
+        work = (
+            cv2.resize(crop, (target_cw, target_ch), interpolation=cv2.INTER_CUBIC)
+            if (target_cw != cw or target_ch != ch)
+            else crop
+        )
+        wh, ww = work.shape[:2]
+        with self._face_lock:
+            self._face_detector.setInputSize((ww, wh))
+            _, faces = self._face_detector.detect(work)
+            if faces is None or len(faces) == 0:
+                return None
+            best_face = max(faces, key=lambda row: float(row[-1]))
+            det_score = float(best_face[-1])
+            fx = ux1 + float(best_face[0]) / scale_x
+            fy = uy1 + float(best_face[1]) / scale_y
+            fw = float(best_face[2]) / scale_x
+            fh = float(best_face[3]) / scale_y
+            face_vec: Optional[np.ndarray] = None
+            if self._face_recognizer is not None:
+                aligned = self._face_recognizer.alignCrop(work, best_face)
+                feat = self._face_recognizer.feature(aligned).flatten().astype(np.float32)
+                face_vec = _l2_normalize(feat)
+        return (fx, fy, fx + fw, fy + fh), det_score, face_vec
+
+    @staticmethod
+    def _extract_person_crop(frame_bgr: np.ndarray, box: Tuple[float, ...]) -> Optional[np.ndarray]:
+        img_h, img_w = frame_bgr.shape[:2]
+        x1 = max(0, int(round(box[0])))
+        y1 = max(0, int(round(box[1])))
+        x2 = min(img_w, int(round(box[2])))
+        y2 = min(img_h, int(round(box[3])))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            return None
+        crop = frame_bgr[y1:y2, x1:x2]
+        if img_w == 960 and img_h == 1080:
+            crop = cv2.resize(
+                crop,
+                (max(2, int(round(crop.shape[1] * 1.5))), max(2, crop.shape[0])),
+                interpolation=cv2.INTER_CUBIC,
+            )
+        return crop.copy()
+
     def detect_and_recognize_faces(
         self,
         frame_bgr: np.ndarray,
@@ -182,68 +285,206 @@ class CrossingReIDMatcher:
         ):
             return [], list(person_boxes_labels)
 
-        img_h, img_w = frame_bgr.shape[:2]
         face_boxes: List[Tuple[Tuple[float, ...], str]] = []
         updated_persons: List[Tuple[Tuple[float, ...], str]] = []
 
         for box, person_label in person_boxes_labels:
-            x1, y1, x2, y2 = [float(v) for v in box]
-            bw = max(1.0, x2 - x1)
-            bh = max(1.0, y2 - y1)
-            pad_x = max(8, int(round(bw * 0.12)))
-            ux1 = max(0, int(round(x1)) - pad_x)
-            uy1 = max(0, int(round(y1)) - 10)
-            ux2 = min(img_w, int(round(x2)) + pad_x)
-            uy2 = min(img_h, int(round(y1 + bh * 0.62)) + 8)
-            crop = frame_bgr[uy1:uy2, ux1:ux2]
-            if crop.size == 0 or crop.shape[0] < 24 or crop.shape[1] < 24:
+            found = self._extract_face_in_box(frame_bgr, box)
+            if found is None:
                 updated_persons.append((box, person_label))
                 continue
-
-            ch, cw = crop.shape[:2]
-            anamorphic_x = 1.5 if (img_w == 960 and img_h == 1080) else 1.0
-            up_scale = 2.0 if min(ch, cw) < 220 else 1.0
-            scale_x = up_scale * anamorphic_x
-            scale_y = up_scale
-            target_cw = max(2, int(round(cw * scale_x)))
-            target_ch = max(2, int(round(ch * scale_y)))
-            work = (
-                cv2.resize(crop, (target_cw, target_ch), interpolation=cv2.INTER_CUBIC)
-                if (target_cw != cw or target_ch != ch)
-                else crop
-            )
-            wh, ww = work.shape[:2]
-            with self._face_lock:
-                self._face_detector.setInputSize((ww, wh))
-                _, faces = self._face_detector.detect(work)
-                if faces is None or len(faces) == 0:
-                    updated_persons.append((box, person_label))
-                    continue
-
-                best_face = max(faces, key=lambda row: float(row[-1]))
-                det_score = float(best_face[-1])
-                fx = ux1 + float(best_face[0]) / scale_x
-                fy = uy1 + float(best_face[1]) / scale_y
-                fw = float(best_face[2]) / scale_x
-                fh = float(best_face[3]) / scale_y
-
-                face_label = f"Face {det_score:.0%}"
-                resolved_person_label = person_label
-                if self._face_recognizer is not None:
-                    aligned = self._face_recognizer.alignCrop(work, best_face)
-                    feat = self._face_recognizer.feature(aligned).flatten().astype(np.float32)
-                    face_vec = _l2_normalize(feat)
+            fbox, det_score, face_vec = found
+            face_label = f"Face {det_score:.0%}"
+            resolved_person_label = person_label
+            if face_vec is not None:
+                with self._face_lock:
                     enrolled_name, rec_label, sim = self._identify_face_vector(face_vec, det_score=det_score)
-                    if enrolled_name:
-                        face_label = f"{enrolled_name} ({sim:.0%})"
-                        resolved_person_label = enrolled_name
-                    else:
-                        face_label = rec_label
-
-            face_boxes.append(((fx, fy, fx + fw, fy + fh), face_label))
+                if enrolled_name:
+                    face_label = f"{enrolled_name} ({sim:.0%})"
+                    resolved_person_label = enrolled_name
+                else:
+                    face_label = rec_label
+            face_boxes.append((fbox, face_label))
             updated_persons.append((box, resolved_person_label))
 
         return face_boxes, updated_persons
+
+    def recognize_and_train_live_frame(
+        self,
+        camera_id: str,
+        frame_bgr: np.ndarray,
+        tracked_objects: Sequence[TrackedObject],
+        timestamp_epoch: Optional[float] = None,
+    ) -> Tuple[List[Tuple[Tuple[float, ...], str]], Dict[int, str]]:
+        """Identify active tracks against persistent Person A/B/C registry and continuously train."""
+        if self.identity_store is None or frame_bgr is None or frame_bgr.size == 0:
+            return [], {}
+
+        now = time.time() if timestamp_epoch is None else float(timestamp_epoch)
+        used_pids_in_cam: Set[str] = set()
+        resolved_labels: Dict[int, str] = {}
+        face_boxes: List[Tuple[Tuple[float, ...], str]] = []
+
+        # Reserve permanent identities already locked to visible tracks in this frame first
+        for obj in tracked_objects:
+            tkey = (camera_id, obj.track_id)
+            bound = self._track_to_person.get(tkey)
+            if bound is not None:
+                pid = bound[0]
+                if pid not in used_pids_in_cam:
+                    used_pids_in_cam.add(pid)
+                else:
+                    # Two simultaneous boxes in the same camera cannot hold the same identity
+                    self._track_to_person.pop(tkey, None)
+
+        for obj in tracked_objects:
+            tkey = (camera_id, obj.track_id)
+            box = tuple(float(v) for v in obj.box_xyxy)
+            found_face = self._extract_face_in_box(frame_bgr, box)
+            fbox = found_face[0] if found_face else None
+            det_score = found_face[1] if found_face else 0.0
+            face_vec = found_face[2] if found_face else None
+
+            bound = self._track_to_person.get(tkey)
+            if bound is not None:
+                pid = bound[0]
+                rec = self.identity_store.get_record(pid)
+                disp = rec.display_name if rec is not None else (self.get_permanent_display_name(pid) or f"Person {pid}")
+                resolved_labels[obj.track_id] = disp
+
+                need_app = (now - self._last_app_refresh.get(tkey, 0.0)) >= 3.0 or (
+                    rec is not None and not rec.appearance_vectors
+                )
+                crop = self._extract_person_crop(frame_bgr, box) if (face_vec is not None or need_app) else None
+                app_vec = self.extract_appearance_embedding(crop) if (need_app and crop is not None) else None
+                if app_vec is not None:
+                    self._last_app_refresh[tkey] = now
+                if face_vec is not None or app_vec is not None:
+                    self.identity_store.record_observation(
+                        person_id=pid,
+                        face_vec=face_vec,
+                        face_score=det_score,
+                        app_vec=app_vec,
+                        crop_bgr=crop,
+                        camera_id=camera_id,
+                        now_epoch=now,
+                    )
+                    updated_rec = self.identity_store.get_record(pid)
+                    if updated_rec is not None:
+                        self._sync_profile_from_record(updated_rec)
+
+                if fbox is not None:
+                    face_boxes.append((fbox, disp))
+                continue
+
+            crop = obj.sharpest_crop_bgr if obj.sharpest_crop_bgr is not None else self._extract_person_crop(frame_bgr, box)
+            live_crop = self._extract_person_crop(frame_bgr, box)
+            app_vec = self.extract_appearance_embedding(live_crop if live_crop is not None else crop)
+            app_thresh = max(0.72, self.config.appearance_match_threshold + 0.06)
+
+            matched_pid, sim, _ = self.identity_store.match_best(
+                face_vec=face_vec,
+                app_vec=app_vec,
+                excluded_person_ids=used_pids_in_cam,
+                face_threshold=self.config.face_match_threshold,
+                appearance_threshold=app_thresh,
+                now_epoch=now,
+                camera_id=camera_id,
+            )
+            if matched_pid is not None:
+                self._track_to_person[tkey] = (matched_pid, sim)
+                used_pids_in_cam.add(matched_pid)
+                self._pending_obs.pop(tkey, None)
+                self.identity_store.record_observation(
+                    person_id=matched_pid,
+                    face_vec=face_vec,
+                    face_score=det_score,
+                    app_vec=app_vec,
+                    crop_bgr=live_crop if live_crop is not None else crop,
+                    camera_id=camera_id,
+                    now_epoch=now,
+                )
+                rec = self.identity_store.get_record(matched_pid)
+                if rec is not None:
+                    self._sync_profile_from_record(rec)
+                disp = rec.display_name if rec is not None else matched_pid
+                resolved_labels[obj.track_id] = disp
+                if fbox is not None:
+                    face_boxes.append((fbox, disp))
+                continue
+
+            # Buffer observations briefly before assigning a new permanent Person A/B/C label
+            pending = self._pending_obs.get(tkey)
+            if pending is None:
+                pending = {
+                    "obs_count": 0,
+                    "face_hits": 0,
+                    "best_face_vec": None,
+                    "best_face_score": 0.0,
+                    "best_crop": None,
+                    "app_vec": None,
+                    "last_epoch": now,
+                }
+                self._pending_obs[tkey] = pending
+
+            pending["obs_count"] += 1
+            pending["last_epoch"] = now
+            if app_vec is not None:
+                pending["app_vec"] = app_vec
+            if live_crop is not None:
+                pending["best_crop"] = live_crop
+            elif pending["best_crop"] is None and crop is not None:
+                pending["best_crop"] = crop
+            if face_vec is not None and det_score >= 0.45:
+                pending["face_hits"] += 1
+                if det_score > float(pending["best_face_score"]):
+                    pending["best_face_score"] = det_score
+                    pending["best_face_vec"] = face_vec
+
+            should_enroll = (pending["face_hits"] >= 2 and float(pending["best_face_score"]) >= 0.45) or (
+                pending["obs_count"] >= 18 and float(obj.confidence) >= 0.55
+            )
+            if should_enroll:
+                recheck_pid, recheck_sim, _ = self.identity_store.match_best(
+                    face_vec=pending["best_face_vec"],
+                    app_vec=pending["app_vec"],
+                    excluded_person_ids=used_pids_in_cam,
+                    face_threshold=self.config.face_match_threshold,
+                    appearance_threshold=app_thresh,
+                    now_epoch=now,
+                    camera_id=camera_id,
+                )
+                if recheck_pid is not None:
+                    self._track_to_person[tkey] = (recheck_pid, recheck_sim)
+                    used_pids_in_cam.add(recheck_pid)
+                    self._pending_obs.pop(tkey, None)
+                    rec = self.identity_store.get_record(recheck_pid)
+                else:
+                    rec = self.identity_store.enroll_new(
+                        face_vec=pending["best_face_vec"],
+                        app_vec=pending["app_vec"],
+                        crop_bgr=pending["best_crop"],
+                        face_score=float(pending["best_face_score"]),
+                        camera_id=camera_id,
+                        now_epoch=now,
+                    )
+                    self._track_to_person[tkey] = (rec.person_id, 1.0)
+                    used_pids_in_cam.add(rec.person_id)
+                    self._pending_obs.pop(tkey, None)
+                if rec is not None:
+                    self._sync_profile_from_record(rec)
+                    resolved_labels[obj.track_id] = rec.display_name
+                    if fbox is not None:
+                        face_boxes.append((fbox, rec.display_name))
+            elif fbox is not None:
+                face_boxes.append((fbox, f"Learning {det_score:.0%}"))
+
+        if len(self._pending_obs) > 256:
+            stale = [k for k, v in self._pending_obs.items() if (now - float(v.get("last_epoch", 0.0))) > 30.0]
+            for k in stale:
+                self._pending_obs.pop(k, None)
+
+        return face_boxes, resolved_labels
 
     def extract_appearance_embedding(self, crop_bgr: Optional[np.ndarray]) -> Optional[np.ndarray]:
         """Extract L2-normalized upper/mid/lower HSV+BGR spatial appearance embedding."""
@@ -296,8 +537,18 @@ class CrossingReIDMatcher:
         if cache_key in self._track_to_person:
             pid, cached_conf = self._track_to_person[cache_key]
             prof = self._profiles.get(pid)
-            display = prof.display_name if prof else f"Person {pid}"
-            if app_vec is not None and prof is not None:
+            display = self.get_permanent_display_name(pid) or f"Person {pid}"
+            if self.identity_store is not None:
+                self.identity_store.record_observation(
+                    person_id=pid,
+                    face_vec=face_vec,
+                    face_score=float(tracked_object.confidence),
+                    app_vec=app_vec,
+                    crop_bgr=crop,
+                    camera_id=camera_id,
+                    now_epoch=timestamp_epoch,
+                )
+            elif app_vec is not None and prof is not None:
                 prof.session_appearance = _blend_ema(prof.session_appearance, app_vec)
             if camera_id == "cam_1" and app_vec is not None:
                 self._room1_recent_gallery[pid] = (app_vec, timestamp_epoch, display)
@@ -308,6 +559,48 @@ class CrossingReIDMatcher:
                 confidence=cached_conf,
                 method="track_lock",
             )
+
+        # Persistent Live Self-Trained Registry (Person A, Person B, ...) when enabled
+        if self.identity_store is not None and not self.config.strict_target_mode:
+            matched_pid, sim, method = self.identity_store.match_best(
+                face_vec=face_vec,
+                app_vec=app_vec,
+                face_threshold=self.config.face_match_threshold,
+                appearance_threshold=max(0.72, self.config.appearance_match_threshold),
+                now_epoch=timestamp_epoch,
+            )
+            if matched_pid is not None:
+                rec = self.identity_store.get_record(matched_pid)
+                self.identity_store.record_observation(
+                    person_id=matched_pid,
+                    face_vec=face_vec,
+                    face_score=float(tracked_object.confidence),
+                    app_vec=app_vec,
+                    crop_bgr=crop,
+                    camera_id=camera_id,
+                    now_epoch=timestamp_epoch,
+                )
+            else:
+                rec = self.identity_store.enroll_new(
+                    face_vec=face_vec,
+                    app_vec=app_vec,
+                    crop_bgr=crop,
+                    face_score=float(tracked_object.confidence),
+                    camera_id=camera_id,
+                    now_epoch=timestamp_epoch,
+                )
+                sim = 1.0
+                method = "live_auto_enroll"
+            if rec is not None:
+                self._sync_profile_from_record(rec)
+                self._track_to_person[cache_key] = (rec.person_id, sim)
+                return ReIDMatchResult(
+                    matched=True,
+                    person_id=rec.person_id,
+                    display_name=rec.display_name,
+                    confidence=sim,
+                    method=method,
+                )
 
         # Strict 2-Student Target Mode (Option 1 + Option 2 hybrid)
         if self.config.strict_target_mode and self._profiles:
