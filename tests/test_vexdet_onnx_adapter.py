@@ -444,3 +444,15 @@ def test_anamorphic_4x3_dvr_letterbox_unpads_correctly() -> None:
     batch = detector.detect(dvr_frame)
     assert len(batch) == 1
     assert batch.boxes_xyxy[0] == pytest.approx([360.0, 0.0, 600.0, 1080.0], abs=3.0)
+
+    # Background query coordinate > 1.5 must NOT break normalized cxcywh decoding for real person queries
+    class _DriftingBgOrt:
+        def run(self, _, __):
+            boxes = np.array([[[0.5, 0.5, 0.25, 0.75], [1.75, 1.80, 0.40, 0.40]]], dtype=np.float32)
+            logits = np.array([[[4.0, -4.0], [-8.0, 4.0]]], dtype=np.float32)
+            return [boxes, logits]
+
+    detector._ort_session = _DriftingBgOrt()
+    batch2 = detector.detect(dvr_frame)
+    assert len(batch2) == 1
+    assert batch2.boxes_xyxy[0] == pytest.approx([360.0, 0.0, 600.0, 1080.0], abs=3.0)

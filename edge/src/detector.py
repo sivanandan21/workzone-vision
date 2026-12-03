@@ -219,7 +219,23 @@ class VexdetOnnxDetector:
         kept_names: List[str] = []
 
         is_coco_91 = int(raw_logits.shape[-1]) >= 80
-        is_normalized = bool(np.max(np.abs(raw_boxes)) <= 1.5)
+        # For COCO RF-DETR in person-only mode, rescue queries where person >= thresh even if furniture/bag slightly tops argmax
+        if (
+            is_coco_91
+            and not self.class_id_to_name
+            and allowed_names == {"person"}
+            and self.coco_person_class_id < int(probs.shape[-1])
+        ):
+            person_scores = probs[:, self.coco_person_class_id]
+            rescue_mask = (class_ids != self.coco_person_class_id) & (person_scores >= self.config.confidence_threshold)
+            if np.any(rescue_mask):
+                class_ids = np.where(rescue_mask, self.coco_person_class_id, class_ids).astype(np.int32)
+                scores = np.where(rescue_mask, person_scores, scores).astype(np.float32)
+
+        high_mask = scores >= self.config.confidence_threshold
+        ref_boxes = raw_boxes[high_mask] if np.any(high_mask) else raw_boxes
+        # Normalized cxcywh boxes live around [0, 1] (unmatched queries can drift >1.5); pixel boxes are >> 4.0
+        is_normalized = bool(np.percentile(np.abs(ref_boxes), 95) <= 2.5) if ref_boxes.size > 0 else True
         for box, score, cid in zip(raw_boxes, scores, class_ids):
             if float(score) < self.config.confidence_threshold:
                 continue

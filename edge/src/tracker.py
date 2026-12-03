@@ -39,8 +39,8 @@ class _BuiltinByteTracker:
 
     def __init__(
         self,
-        high_thresh: float = 0.36,
-        low_thresh: float = 0.22,
+        high_thresh: float = 0.38,
+        low_thresh: float = 0.24,
         iou_thresh: float = 0.20,
         max_lost_frames: int = 45,
     ) -> None:
