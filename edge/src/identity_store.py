@@ -186,7 +186,7 @@ class PersistentIdentityStore:
                     best_pid, best_sim = face_scores[0]
                     second_sim = face_scores[1][1] if len(face_scores) > 1 else 0.0
                     margin = best_sim - second_sim
-                    if best_sim >= face_threshold and (len(face_scores) == 1 or margin >= 0.04):
+                    if best_sim >= face_threshold and (len(face_scores) == 1 or margin >= 0.04 or best_sim >= 0.66):
                         return best_pid, best_sim, "live_face"
 
             # 1b. Multi-modal face + deep OSNet-AIN hybrid (handles tilted/looking-down CCTV angles)
@@ -242,7 +242,7 @@ class PersistentIdentityStore:
                     best_pid, best_sim = app_scores[0]
                     second_sim = app_scores[1][1] if len(app_scores) > 1 else 0.0
                     if best_sim >= appearance_threshold and (
-                        len(app_scores) == 1 or (best_sim - second_sim) >= 0.04
+                        len(app_scores) == 1 or (best_sim - second_sim) >= 0.04 or best_sim >= 0.91
                     ):
                         return best_pid, best_sim, "live_appearance"
 

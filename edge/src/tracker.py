@@ -39,9 +39,9 @@ class _BuiltinByteTracker:
 
     def __init__(
         self,
-        high_thresh: float = 0.35,
-        low_thresh: float = 0.20,
-        iou_thresh: float = 0.22,
+        high_thresh: float = 0.36,
+        low_thresh: float = 0.22,
+        iou_thresh: float = 0.20,
         max_lost_frames: int = 45,
     ) -> None:
         self.high_thresh = high_thresh
@@ -143,26 +143,45 @@ class _BuiltinByteTracker:
             )
 
         for t_idx in still_unmatched_tracks:
-            self._tracks[t_idx].misses += 1
-            self._tracks[t_idx].box_xyxy = pred_boxes[t_idx]
+            t = self._tracks[t_idx]
+            t.misses += 1
+            t.velocity = t.velocity * 0.4
+            if t.misses <= 3:
+                t.box_xyxy = pred_boxes[t_idx]
 
         # Spawn new tracks from remaining high-confidence detections
         active_results: List[Tuple[int, np.ndarray, float, str]] = []
         matched_t_indices = {t_idx for t_idx, _ in matched_1 + matched_2}
+        matched_boxes: List[np.ndarray] = []
         for t_idx in matched_t_indices:
             t = self._tracks[t_idx]
+            matched_boxes.append(t.box_xyxy)
             active_results.append((t.track_id, t.box_xyxy.copy(), t.confidence, t.class_name))
 
         for d_idx in unmatched_high:
+            cand_box = batch.boxes_xyxy[d_idx].astype(np.float32)
+            cand_conf = float(batch.scores[d_idx])
+            if matched_boxes and cand_conf < 0.65:
+                m_arr = np.stack(matched_boxes, axis=0)
+                ious_m = compute_iou_matrix(cand_box[None, :], m_arr)[0]
+                cand_area = max(1.0, float((cand_box[2] - cand_box[0]) * (cand_box[3] - cand_box[1])))
+                ix1 = np.maximum(cand_box[0], m_arr[:, 0])
+                iy1 = np.maximum(cand_box[1], m_arr[:, 1])
+                ix2 = np.minimum(cand_box[2], m_arr[:, 2])
+                iy2 = np.minimum(cand_box[3], m_arr[:, 3])
+                inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+                if float(np.max(ious_m)) >= 0.42 or float(np.max(inter) / cand_area) >= 0.75:
+                    continue
             new_t = _TrackState(
                 track_id=self._next_id,
-                box_xyxy=batch.boxes_xyxy[d_idx].astype(np.float32),
+                box_xyxy=cand_box,
                 velocity=np.zeros(4, dtype=np.float32),
-                confidence=float(batch.scores[d_idx]),
+                confidence=cand_conf,
                 class_name=batch.class_names[d_idx],
             )
             self._next_id += 1
             self._tracks.append(new_t)
+            matched_boxes.append(cand_box)
             active_results.append((new_t.track_id, new_t.box_xyxy.copy(), new_t.confidence, new_t.class_name))
 
         # Prune expired lost tracks
