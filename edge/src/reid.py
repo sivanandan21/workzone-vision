@@ -104,18 +104,11 @@ class CrossingReIDMatcher:
         if reid_path.is_file():
             import onnxruntime as ort
             avail = ort.get_available_providers()
-            provs: List[str] = []
-            if "CUDAExecutionProvider" in avail:
-                provs.append("CUDAExecutionProvider")
-            if "DmlExecutionProvider" in avail:
-                provs.append("DmlExecutionProvider")
-            provs.append("CPUExecutionProvider")
+            # Keep DmlExecutionProvider exclusive to VexdetOnnxDetector (two DML sessions crash 0xC0000005)
+            provs = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in avail else ["CPUExecutionProvider"]
             opts = ort.SessionOptions()
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            if "DmlExecutionProvider" in provs:
-                opts.enable_mem_pattern = False
-                opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            elif provs == ["CPUExecutionProvider"]:
+            if provs == ["CPUExecutionProvider"]:
                 opts.intra_op_num_threads = 4
             self._reid_ort = ort.InferenceSession(str(reid_path), sess_options=opts, providers=provs)
 
@@ -347,7 +340,7 @@ class CrossingReIDMatcher:
 
         resolved_labels: Dict[int, str] = {}
         face_boxes: List[Tuple[Tuple[float, ...], str]] = []
-        app_thresh = 0.66 if self._reid_ort is not None else max(0.74, self.config.appearance_match_threshold + 0.08)
+        app_thresh = 0.76 if self._reid_ort is not None else max(0.74, self.config.appearance_match_threshold + 0.08)
         handoff_thresh = 0.45 if self._reid_ort is not None else 0.70
 
         # Reserve permanent identities already locked to visible tracks in this frame first
@@ -427,7 +420,20 @@ class CrossingReIDMatcher:
 
             crop = obj.sharpest_crop_bgr if obj.sharpest_crop_bgr is not None else self._extract_person_crop(frame_bgr, box)
             live_crop = self._extract_person_crop(frame_bgr, box)
-            app_vec = self.extract_appearance_embedding(live_crop if live_crop is not None else crop)
+            pending_prev = self._pending_obs.get(tkey)
+            next_obs_num = (int(pending_prev["obs_count"]) + 1) if pending_prev is not None else 1
+            run_app = (
+                self._reid_ort is None
+                or face_vec is not None
+                or next_obs_num == 1
+                or (next_obs_num % 4 == 0)
+                or next_obs_num >= 25
+            )
+            app_vec = (
+                self.extract_appearance_embedding(live_crop if live_crop is not None else crop)
+                if run_app
+                else (pending_prev.get("app_vec") if pending_prev is not None else None)
+            )
 
             matched_pid, sim, method = self.identity_store.match_best(
                 face_vec=face_vec,
@@ -627,7 +633,7 @@ class CrossingReIDMatcher:
                 app_vec=app_vec,
                 active_other_cam_pids=active_other,
                 face_threshold=self.config.face_match_threshold,
-                appearance_threshold=0.66 if self._reid_ort is not None else max(0.74, self.config.appearance_match_threshold + 0.08),
+                appearance_threshold=0.76 if self._reid_ort is not None else max(0.74, self.config.appearance_match_threshold + 0.08),
                 handoff_appearance_threshold=0.45 if self._reid_ort is not None else 0.70,
                 now_epoch=timestamp_epoch,
                 camera_id=camera_id,
