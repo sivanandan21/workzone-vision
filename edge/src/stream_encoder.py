@@ -21,7 +21,7 @@ def compute_display_resolution(frame_w: int, frame_h: int, target_height: Option
     """Return high-clarity even-aligned display resolution for live CCTV streams.
 
     Converts anamorphic 960x1080 (1080N DVR) streams to crisp 4:3 proportions
-    (1440x1080 at native height, or 2880x2160 when target_height=2160 for 4K).
+    (1440x1080 at native height, 2880x2160 at 4K, or 3520x2640 at H.264 Level 5.1 UHD+).
     """
     base_w = 1440 if (frame_w == 960 and frame_h == 1080) else max(2, int(frame_w))
     base_h = max(2, int(frame_h))
@@ -110,11 +110,14 @@ class Fmp4H264Encoder:
             (
                 "h264_nvenc",
                 {
-                    "preset": "p2",
+                    "preset": "p4",
                     "tune": "ull",
                     "zerolatency": "1",
+                    "profile": "high",
                     "rc": "vbr",
-                    "cq": "22",
+                    "cq": "15",
+                    "spatial_aq": "1",
+                    "aq-strength": "8",
                     "maxrate": f"{self.bitrate_kbps}k",
                     "bufsize": f"{self.bitrate_kbps * 2}k",
                     "g": str(self.gop_frames),
@@ -189,7 +192,11 @@ class Fmp4H264Encoder:
             pts = max(self._last_pts + 1, int(round((now - self._start_wall) * 90000.0)))
         self._last_pts = pts
 
-        video_frame = self._av.VideoFrame.from_ndarray(frame_bgr, format="bgr24")
+        if (frame_bgr.shape[1] & 1) == 0 and (frame_bgr.shape[0] & 1) == 0:
+            yuv_i420 = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2YUV_I420)
+            video_frame = self._av.VideoFrame.from_ndarray(yuv_i420, format="yuv420p")
+        else:
+            video_frame = self._av.VideoFrame.from_ndarray(frame_bgr, format="bgr24")
         video_frame.pts = pts
         video_frame.time_base = Fraction(1, 90000)
 

@@ -339,3 +339,61 @@ def test_rtsp_ffmpeg_options_scoped_to_rtsp_streams(monkeypatch) -> None:
     capture._open_video_capture("/tmp/sim_cam1.mp4", prefer_ffmpeg=False)
     assert seen_opts[-1][1] is None
     assert os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS") == "rtsp_transport;tcp|fflags;nobuffer"
+
+
+def test_clarity_level51_resolution_and_live_face_boxes() -> None:
+    from edge.src.config import ReIDConfig
+    from edge.src.reid import CrossingReIDMatcher, EnrolledProfile
+    from edge.src.stream_encoder import compute_display_resolution
+    from edge.src.vision_utils import annotate_monitor_frame, enhance_cctv_clarity_bgr
+
+    assert compute_display_resolution(960, 1080, target_height=2640) == (3520, 2640)
+
+    # Daylight clarity filter sharpens details while keeping bright scene exposure intact
+    rng = np.random.default_rng(11)
+    bright = rng.integers(100, 190, size=(240, 320, 3), dtype=np.uint8)
+    clarified = enhance_cctv_clarity_bgr(bright)
+    assert clarified.shape == bright.shape and clarified.dtype == np.uint8
+
+    # Live face detector/recognizer maps enrolled face vector onto both face box and person tag
+    cfg = ReIDConfig(strict_target_mode=False)
+    reid = CrossingReIDMatcher(cfg)
+    enrolled_vec = np.zeros((128,), dtype=np.float32)
+    enrolled_vec[0] = 1.0
+    reid._profiles["001"] = EnrolledProfile(person_id="001", display_name="Alice", face_embeddings=[enrolled_vec])
+
+    class _MockFD:
+        def setInputSize(self, sz):
+            self.sz = sz
+
+        def detect(self, img):
+            return 1, np.array([[20.0, 10.0, 40.0, 45.0, 0.92]], dtype=np.float32)
+
+    class _MockFR:
+        def alignCrop(self, img, face):
+            return img
+
+        def feature(self, aligned):
+            v = np.zeros((1, 128), dtype=np.float32)
+            v[0, 0] = 0.98
+            v[0, 1] = 0.1
+            return v
+
+    reid._face_detector = _MockFD()
+    reid._face_recognizer = _MockFR()
+
+    frame = np.full((360, 480, 3), 120, dtype=np.uint8)
+    face_boxes, updated_persons = reid.detect_and_recognize_faces(
+        frame,
+        [((100.0, 50.0, 240.0, 320.0), "Person 1")],
+    )
+    assert len(face_boxes) == 1
+    assert face_boxes[0][1].startswith("Alice")
+    assert updated_persons[0][1] == "Alice"
+
+    rendered = annotate_monitor_frame(
+        frame,
+        boxes_with_labels=updated_persons,
+        face_boxes_with_labels=face_boxes,
+    )
+    assert rendered.shape == frame.shape

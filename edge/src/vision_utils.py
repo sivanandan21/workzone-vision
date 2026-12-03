@@ -78,6 +78,35 @@ def enhance_low_light_bgr(
     return cv2.cvtColor(enhanced_rgb, cv2.COLOR_RGB2BGR)
 
 
+def enhance_cctv_clarity_bgr(
+    frame_bgr: np.ndarray,
+    low_light_threshold: float = 92.0,
+) -> np.ndarray:
+    """Recover local contrast and sharpen facial/clothing edges cleanly without halos."""
+    if frame_bgr is None or frame_bgr.size == 0 or frame_bgr.ndim != 3:
+        return frame_bgr
+
+    lab = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    mean_l = float(np.mean(l_ch))
+    if mean_l < float(low_light_threshold):
+        gamma = float(np.clip(mean_l / 120.0, 0.38, 0.90))
+        lut = np.array(
+            [min(255, int(round(((i / 255.0) ** gamma) * 255.0))) for i in range(256)],
+            dtype=np.uint8,
+        )
+        l_ch = cv2.LUT(l_ch, lut)
+        eff_clip = 3.2 if mean_l < 65.0 else 2.4
+    else:
+        eff_clip = 1.25
+
+    clahe = cv2.createCLAHE(clipLimit=eff_clip, tileGridSize=(8, 8))
+    l_enhanced = clahe.apply(l_ch)
+    clean_bgr = cv2.cvtColor(cv2.merge([l_enhanced, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+    soft = cv2.GaussianBlur(clean_bgr, (0, 0), 0.85)
+    return cv2.addWeighted(clean_bgr, 1.22, soft, -0.22, 0)
+
+
 def compute_iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
     """Pairwise IoU matrix between [x1, y1, x2, y2] arrays."""
     if len(boxes_a) == 0 or len(boxes_b) == 0:
@@ -201,8 +230,9 @@ def annotate_monitor_frame(
     tripwire_segment: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
     tripwire_label: str = "tripwire",
     timestamp_label: Optional[str] = None,
+    face_boxes_with_labels: Optional[List[Tuple[Tuple[float, float, float, float], str]]] = None,
 ) -> np.ndarray:
-    """Draw green bounding boxes, optional doorway tripwire, and live timestamp HUD."""
+    """Draw green person boxes, cyan face boxes, optional tripwire, and live timestamp HUD."""
     canvas = frame_bgr.copy()
 
     if tripwire_segment is not None:
@@ -230,31 +260,49 @@ def annotate_monitor_frame(
             )
 
     scale = max(1.0, float(canvas.shape[0]) / 720.0)
-    box_thick = max(2, int(round(2.0 * scale)))
-    font_scale = round(0.52 * scale, 2)
-    font_thick = max(2, int(round(1.8 * scale)))
-    pad_x = max(5, int(round(5.0 * scale)))
-    pad_y = max(5, int(round(5.0 * scale)))
+    box_thick = max(2, int(round(1.9 * scale)))
+    font_scale = round(0.46 * scale, 2)
+    font_thick = max(1, int(round(1.6 * scale)))
+    pad_x = max(4, int(round(4.5 * scale)))
+    pad_y = max(4, int(round(4.0 * scale)))
 
-    for (bx1, by1, bx2, by2), label in boxes_with_labels:
-        ix1, iy1, ix2, iy2 = int(bx1), int(by1), int(bx2), int(by2)
-        box_color = (95, 235, 95)
+    def _draw_labeled_box(
+        box: Tuple[float, float, float, float],
+        label: str,
+        box_color: Tuple[int, int, int],
+        tag_below: bool = False,
+    ) -> None:
+        ix1, iy1, ix2, iy2 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
         cv2.rectangle(canvas, (ix1, iy1), (ix2, iy2), box_color, box_thick, cv2.LINE_AA)
-
+        if not label:
+            return
         (lw, lh), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thick)
-        tag_y1 = max(0, iy1 - lh - baseline - pad_y - 2)
+        tag_h = lh + baseline + pad_y + 2
+        if tag_below and iy2 + tag_h < canvas.shape[0]:
+            ty1, ty2 = iy2, iy2 + tag_h
+            text_y = iy2 + lh + max(2, pad_y // 2)
+        else:
+            ty1 = max(0, iy1 - tag_h)
+            ty2 = iy1 if iy1 >= tag_h else tag_h
+            text_y = max(lh + 2, ty2 - pad_y)
         tag_x2 = min(canvas.shape[1] - 1, ix1 + lw + pad_x * 2)
-        cv2.rectangle(canvas, (ix1, tag_y1), (tag_x2, iy1), box_color, -1)
+        cv2.rectangle(canvas, (ix1, ty1), (tag_x2, ty2), box_color, -1)
         cv2.putText(
             canvas,
             label,
-            (ix1 + pad_x, max(lh + 2, iy1 - pad_y)),
+            (ix1 + pad_x, text_y),
             cv2.FONT_HERSHEY_SIMPLEX,
             font_scale,
-            (15, 35, 15),
+            (15, 25, 20),
             font_thick,
             cv2.LINE_AA,
         )
+
+    for box, label in boxes_with_labels:
+        _draw_labeled_box(box, label, (95, 235, 95), tag_below=False)
+
+    for fbox, flabel in (face_boxes_with_labels or ()):
+        _draw_labeled_box(fbox, flabel, (255, 205, 55), tag_below=True)
 
     if timestamp_label:
         # Cover DVR's drifted OSD zone in top-right with exact local wall-clock date/time

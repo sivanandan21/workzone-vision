@@ -19,7 +19,7 @@ import numpy as np
 from edge.src.capture import FramePacket, LatestFrameStream, SequentialVideoReader, _normalize_rtsp_source
 from edge.src.config import SystemConfig
 from edge.src.detector import DetectionBatch, PersonDetectorBackend, VexdetOnnxDetector
-from edge.src.vision_utils import compute_iou_matrix, enhance_low_light_bgr
+from edge.src.vision_utils import compute_iou_matrix, enhance_cctv_clarity_bgr, enhance_low_light_bgr
 from edge.src.publisher import CloudEventPublisher
 from edge.src.reid import CrossingReIDMatcher
 from edge.src.stream_encoder import (
@@ -78,6 +78,7 @@ class EdgePipelineProcessor:
             ),
         )
         self._latest_boxes_labels: Dict[str, List[Tuple[Tuple[float, ...], str]]] = {}
+        self._latest_face_boxes_labels: Dict[str, List[Tuple[Tuple[float, ...], str]]] = {}
         self._preview_pusher: Optional[_AsyncFramePreviewPusher] = None
         if config.cloud.transport.lower() == "https" and config.cloud.api_endpoint:
             self._preview_pusher = _AsyncFramePreviewPusher(
@@ -121,8 +122,8 @@ class EdgePipelineProcessor:
         self,
         packet: FramePacket,
         iso_timestamp_override: Optional[str] = None,
-    ) -> Tuple[List[Dict[str, Any]], List[Tuple[Tuple[float, ...], str]]]:
-        """Run detection, ByteTrack, tripwire crossings, and update overlay cache."""
+    ) -> Tuple[List[Dict[str, Any]], List[Tuple[Tuple[float, ...], str]], List[Tuple[Tuple[float, ...], str]]]:
+        """Run detection, ByteTrack, tripwire crossings, face recognition, and overlay cache update."""
         cam_id = packet.camera_id
         frame_bgr = packet.frame_bgr
         h, w = frame_bgr.shape[:2]
@@ -145,15 +146,24 @@ class EdgePipelineProcessor:
                     self.publisher.flush_pending()
 
         boxes_labels = self._compute_overlay_boxes(cam_id, tracked, batch)
+        face_boxes_labels, boxes_labels = self.reid.detect_and_recognize_faces(frame_bgr, boxes_labels)
         with self._overlay_lock:
             self._latest_boxes_labels[cam_id] = boxes_labels
-        return emitted, boxes_labels
+            self._latest_face_boxes_labels[cam_id] = face_boxes_labels
+        return emitted, boxes_labels, face_boxes_labels
 
     def process_frame(self, packet: FramePacket, iso_timestamp_override: Optional[str] = None) -> List[Dict[str, Any]]:
         """Process one camera frame packet synchronously; returns any emitted crossing payloads."""
-        emitted, boxes_labels = self._run_inference_step(packet, iso_timestamp_override)
+        emitted, boxes_labels, face_boxes_labels = self._run_inference_step(packet, iso_timestamp_override)
         h, w = packet.frame_bgr.shape[:2]
-        self._push_preview_frame(packet.camera_id, packet.frame_bgr, boxes_labels, w, h)
+        self._push_preview_frame(
+            packet.camera_id,
+            packet.frame_bgr,
+            boxes_labels,
+            w,
+            h,
+            face_boxes_labels=face_boxes_labels,
+        )
         return emitted
 
     def _get_or_create_fmp4_encoder(self, cam_id: str, dst_w: int, dst_h: int) -> Optional[Fmp4H264Encoder]:
@@ -169,8 +179,8 @@ class EdgePipelineProcessor:
             try:
                 cam_cfg = self.config.cameras.get(cam_id)
                 fps = int(round(cam_cfg.target_fps)) if cam_cfg is not None else 15
-                bitrate = 1400 if self._active_stream_count > 1 else 2200
-                existing = Fmp4H264Encoder(width=dst_w, height=dst_h, fps=fps, bitrate_kbps=bitrate, gop_frames=20)
+                bitrate = 4200 if self._active_stream_count > 1 else 6500
+                existing = Fmp4H264Encoder(width=dst_w, height=dst_h, fps=fps, bitrate_kbps=bitrate, gop_frames=24)
                 self._fmp4_encoders[cam_id] = existing
             except ImportError:
                 return None
@@ -183,8 +193,9 @@ class EdgePipelineProcessor:
         boxes_labels: List[Tuple[Tuple[float, ...], str]],
         frame_w: int,
         frame_h: int,
+        face_boxes_labels: Optional[List[Tuple[Tuple[float, ...], str]]] = None,
     ) -> None:
-        """Encode full-clarity annotated video to H.264 fMP4 WebSocket (or JPEG HTTP fallback)."""
+        """Encode crystal-clear annotated video to H.264 fMP4 WebSocket (or crisp JPEG HTTP fallback)."""
         if self._preview_pusher is None:
             return
         now = time.time()
@@ -195,69 +206,74 @@ class EdgePipelineProcessor:
             from edge.src.vision_utils import annotate_monitor_frame
 
             ws_active = self._preview_pusher.ws_streaming_active(cam_id)
-            visible_base = enhance_low_light_bgr(frame_bgr)
+            snap_w, snap_h = compute_display_resolution(frame_w, frame_h, target_height=None)
+            native_base = (
+                cv2.resize(frame_bgr, (snap_w, snap_h), interpolation=cv2.INTER_LANCZOS4)
+                if (snap_w != frame_w or snap_h != frame_h)
+                else frame_bgr
+            )
+            clarity_base = enhance_cctv_clarity_bgr(native_base)
             live_ts_label = datetime.fromtimestamp(now).strftime("%d %b %Y  %I:%M:%S %p")
-            target_height = 2160 if (ws_active and cam_id not in self._no_4k_fallback) else None
+            target_height = 2640 if (ws_active and cam_id not in self._no_4k_fallback) else None
             dst_w, dst_h = compute_display_resolution(frame_w, frame_h, target_height=target_height)
 
-            # Primary: 4K-upscaled hardware-encoded H.264 fragmented MP4 stream via WebSocket
+            # Primary: H.264 Level 5.1 UHD+ (3520x2640) Spatial-AQ hardware fMP4 stream via WebSocket
             if ws_active:
                 encoder = self._get_or_create_fmp4_encoder(cam_id, dst_w, dst_h)
                 if encoder is not None:
                     # Fallback cleanly to 1440x1080 if host lacks GPU NVENC (remember choice to avoid thrashing)
                     if encoder.codec_name == "libx264" and dst_h > 1080:
                         self._no_4k_fallback.add(cam_id)
-                        dst_w, dst_h = compute_display_resolution(frame_w, frame_h, target_height=None)
+                        dst_w, dst_h = snap_w, snap_h
                         encoder = self._get_or_create_fmp4_encoder(cam_id, dst_w, dst_h)
                     if encoder is not None:
                         target_bgr = (
-                            cv2.resize(visible_base, (dst_w, dst_h), interpolation=cv2.INTER_CUBIC)
-                            if (dst_w != frame_w or dst_h != frame_h)
-                            else visible_base
+                            cv2.resize(clarity_base, (dst_w, dst_h), interpolation=cv2.INTER_LANCZOS4)
+                            if (dst_w != snap_w or dst_h != snap_h)
+                            else clarity_base
                         )
                         scaled_boxes = scale_boxes_for_display(boxes_labels, frame_w, frame_h, dst_w, dst_h)
+                        scaled_faces = scale_boxes_for_display(face_boxes_labels or [], frame_w, frame_h, dst_w, dst_h)
                         annotated = annotate_monitor_frame(
                             target_bgr,
                             boxes_with_labels=scaled_boxes,
                             tripwire_segment=None,
                             tripwire_label="",
                             timestamp_label=live_ts_label,
+                            face_boxes_with_labels=scaled_faces,
                         )
                         init_seg, frags = encoder.encode_frame(annotated, timestamp=now)
                         if init_seg is not None or frags:
                             self._preview_pusher.submit_fmp4(cam_id, init_seg, frags)
                         if (now - self._last_snapshot_push.get(cam_id, 0.0)) >= 1.5:
                             self._last_snapshot_push[cam_id] = now
-                            snap_w, snap_h = compute_display_resolution(frame_w, frame_h, target_height=None)
-                            snap_img = (
-                                cv2.resize(annotated, (snap_w, snap_h), interpolation=cv2.INTER_AREA)
-                                if (dst_w != snap_w or dst_h != snap_h)
-                                else annotated
+                            scaled_snap_boxes = scale_boxes_for_display(boxes_labels, frame_w, frame_h, snap_w, snap_h)
+                            scaled_snap_faces = scale_boxes_for_display(face_boxes_labels or [], frame_w, frame_h, snap_w, snap_h)
+                            snap_img = annotate_monitor_frame(
+                                clarity_base,
+                                boxes_with_labels=scaled_snap_boxes,
+                                tripwire_segment=None,
+                                tripwire_label="",
+                                timestamp_label=live_ts_label,
+                                face_boxes_with_labels=scaled_snap_faces,
                             )
-                            ok, snap_buf = cv2.imencode(".jpg", snap_img, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+                            ok, snap_buf = cv2.imencode(".jpg", snap_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
                             if ok:
                                 self._preview_pusher.submit(cam_id, snap_buf.tobytes())
                         return
 
-            # Fallback: crisp 4:3 HTTP JPEG upload when PyAV/WebSocket endpoint is unavailable
-            max_fb_w = 720 if self._active_stream_count > 1 else 960
-            fb_quality = 72 if self._active_stream_count > 1 else 76
-            fb_w = min(dst_w, max_fb_w)
-            fb_h = max(2, int(round(dst_h * (float(fb_w) / float(dst_w)))) & ~1) if fb_w != dst_w else dst_h
-            fb_base = (
-                cv2.resize(visible_base, (fb_w, fb_h), interpolation=cv2.INTER_AREA)
-                if (fb_w != frame_w or fb_h != frame_h)
-                else visible_base
-            )
-            scaled_fb_boxes = scale_boxes_for_display(boxes_labels, frame_w, frame_h, fb_w, fb_h)
+            # Fallback: crisp 1440x1080 4:3 HTTP JPEG upload when PyAV/WebSocket endpoint is unavailable
+            scaled_fb_boxes = scale_boxes_for_display(boxes_labels, frame_w, frame_h, snap_w, snap_h)
+            scaled_fb_faces = scale_boxes_for_display(face_boxes_labels or [], frame_w, frame_h, snap_w, snap_h)
             annotated_fb = annotate_monitor_frame(
-                fb_base,
+                clarity_base,
                 boxes_with_labels=scaled_fb_boxes,
                 tripwire_segment=None,
                 tripwire_label="",
                 timestamp_label=live_ts_label,
+                face_boxes_with_labels=scaled_fb_faces,
             )
-            ok, buf = cv2.imencode(".jpg", annotated_fb, [int(cv2.IMWRITE_JPEG_QUALITY), fb_quality])
+            ok, buf = cv2.imencode(".jpg", annotated_fb, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
             if ok:
                 self._preview_pusher.submit(cam_id, buf.tobytes())
         except Exception as exc:

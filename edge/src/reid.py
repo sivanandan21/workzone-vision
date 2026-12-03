@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+import threading
+from typing import Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -49,7 +50,9 @@ class CrossingReIDMatcher:
         self._profiles: Dict[str, EnrolledProfile] = {}
         self._track_to_person: Dict[Tuple[str, int], Tuple[str, float]] = {}
         self._room1_recent_gallery: Dict[str, Tuple[np.ndarray, float, str]] = {}
+        self._live_face_gallery: List[Tuple[str, np.ndarray]] = []
         self._next_anon_num = 1
+        self._face_lock = threading.Lock()
 
         self._load_optional_models()
         self._load_enrolled_profiles()
@@ -58,7 +61,8 @@ class CrossingReIDMatcher:
         fd_path = Path(self.config.face_detector_onnx)
         fr_path = Path(self.config.face_recognizer_onnx)
         if fd_path.is_file() and fr_path.is_file() and hasattr(cv2, "FaceDetectorYN"):
-            self._face_detector = cv2.FaceDetectorYN.create(str(fd_path), "", (320, 320))
+            # Lower score_threshold from default 0.90 so distant/CCTV faces are reliably captured
+            self._face_detector = cv2.FaceDetectorYN.create(str(fd_path), "", (320, 320), 0.38, 0.30, 5000)
             self._face_recognizer = cv2.FaceRecognizerSF.create(str(fr_path), "")
 
         reid_path = Path(self.config.appearance_reid_onnx)
@@ -113,13 +117,133 @@ class CrossingReIDMatcher:
         h, w = crop_bgr.shape[:2]
         if h < 32 or w < 32:
             return None
-        self._face_detector.setInputSize((w, h))
-        _, faces = self._face_detector.detect(crop_bgr)
-        if faces is None or len(faces) == 0:
-            return None
-        aligned = self._face_recognizer.alignCrop(crop_bgr, faces[0])
-        feat = self._face_recognizer.feature(aligned).flatten().astype(np.float32)
+        work = cv2.resize(crop_bgr, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC) if min(h, w) < 180 else crop_bgr
+        wh, ww = work.shape[:2]
+        with self._face_lock:
+            self._face_detector.setInputSize((ww, wh))
+            _, faces = self._face_detector.detect(work)
+            if faces is None or len(faces) == 0:
+                return None
+            aligned = self._face_recognizer.alignCrop(work, faces[0])
+            feat = self._face_recognizer.feature(aligned).flatten().astype(np.float32)
         return _l2_normalize(feat)
+
+    def _identify_face_vector(
+        self,
+        face_vec: np.ndarray,
+        det_score: float = 1.0,
+    ) -> Tuple[Optional[str], str, float]:
+        """Match a face vector against enrolled profiles first, then cross-camera live faces."""
+        best_enrolled: Optional[Tuple[str, float]] = None
+        for prof in self._profiles.values():
+            if not prof.face_embeddings:
+                continue
+            sim = max(float(np.dot(face_vec, ref)) for ref in prof.face_embeddings)
+            if best_enrolled is None or sim > best_enrolled[1]:
+                best_enrolled = (prof.display_name, sim)
+
+        if best_enrolled is not None and best_enrolled[1] >= self.config.face_match_threshold:
+            return best_enrolled[0], best_enrolled[0], best_enrolled[1]
+
+        best_idx = -1
+        best_sim = 0.0
+        for idx, (_, ref_vec) in enumerate(self._live_face_gallery):
+            sim = float(np.dot(face_vec, ref_vec))
+            if sim > best_sim:
+                best_sim = sim
+                best_idx = idx
+
+        match_thresh = max(0.38, self.config.face_match_threshold)
+        if best_idx >= 0 and best_sim >= match_thresh:
+            face_name, old_vec = self._live_face_gallery[best_idx]
+            if best_sim >= 0.48 and det_score >= 0.45:
+                self._live_face_gallery[best_idx] = (face_name, _blend_ema(old_vec, face_vec, alpha=0.25))
+            return None, face_name, best_sim
+
+        if det_score < 0.45:
+            return None, f"Face {det_score:.0%}", det_score
+
+        face_name = f"Face {len(self._live_face_gallery) + 1}"
+        if len(self._live_face_gallery) < 32:
+            self._live_face_gallery.append((face_name, face_vec))
+        return None, face_name, 1.0
+
+    def detect_and_recognize_faces(
+        self,
+        frame_bgr: np.ndarray,
+        person_boxes_labels: Sequence[Tuple[Tuple[float, ...], str]],
+    ) -> Tuple[List[Tuple[Tuple[float, ...], str]], List[Tuple[Tuple[float, ...], str]]]:
+        """Detect visible human faces strictly inside active person detections and identify them."""
+        if (
+            self._face_detector is None
+            or not person_boxes_labels
+            or frame_bgr is None
+            or frame_bgr.size == 0
+        ):
+            return [], list(person_boxes_labels)
+
+        img_h, img_w = frame_bgr.shape[:2]
+        face_boxes: List[Tuple[Tuple[float, ...], str]] = []
+        updated_persons: List[Tuple[Tuple[float, ...], str]] = []
+
+        for box, person_label in person_boxes_labels:
+            x1, y1, x2, y2 = [float(v) for v in box]
+            bw = max(1.0, x2 - x1)
+            bh = max(1.0, y2 - y1)
+            pad_x = max(8, int(round(bw * 0.12)))
+            ux1 = max(0, int(round(x1)) - pad_x)
+            uy1 = max(0, int(round(y1)) - 10)
+            ux2 = min(img_w, int(round(x2)) + pad_x)
+            uy2 = min(img_h, int(round(y1 + bh * 0.62)) + 8)
+            crop = frame_bgr[uy1:uy2, ux1:ux2]
+            if crop.size == 0 or crop.shape[0] < 24 or crop.shape[1] < 24:
+                updated_persons.append((box, person_label))
+                continue
+
+            ch, cw = crop.shape[:2]
+            anamorphic_x = 1.5 if (img_w == 960 and img_h == 1080) else 1.0
+            up_scale = 2.0 if min(ch, cw) < 220 else 1.0
+            scale_x = up_scale * anamorphic_x
+            scale_y = up_scale
+            target_cw = max(2, int(round(cw * scale_x)))
+            target_ch = max(2, int(round(ch * scale_y)))
+            work = (
+                cv2.resize(crop, (target_cw, target_ch), interpolation=cv2.INTER_CUBIC)
+                if (target_cw != cw or target_ch != ch)
+                else crop
+            )
+            wh, ww = work.shape[:2]
+            with self._face_lock:
+                self._face_detector.setInputSize((ww, wh))
+                _, faces = self._face_detector.detect(work)
+                if faces is None or len(faces) == 0:
+                    updated_persons.append((box, person_label))
+                    continue
+
+                best_face = max(faces, key=lambda row: float(row[-1]))
+                det_score = float(best_face[-1])
+                fx = ux1 + float(best_face[0]) / scale_x
+                fy = uy1 + float(best_face[1]) / scale_y
+                fw = float(best_face[2]) / scale_x
+                fh = float(best_face[3]) / scale_y
+
+                face_label = f"Face {det_score:.0%}"
+                resolved_person_label = person_label
+                if self._face_recognizer is not None:
+                    aligned = self._face_recognizer.alignCrop(work, best_face)
+                    feat = self._face_recognizer.feature(aligned).flatten().astype(np.float32)
+                    face_vec = _l2_normalize(feat)
+                    enrolled_name, rec_label, sim = self._identify_face_vector(face_vec, det_score=det_score)
+                    if enrolled_name:
+                        face_label = f"{enrolled_name} ({sim:.0%})"
+                        resolved_person_label = enrolled_name
+                    else:
+                        face_label = rec_label
+
+            face_boxes.append(((fx, fy, fx + fw, fy + fh), face_label))
+            updated_persons.append((box, resolved_person_label))
+
+        return face_boxes, updated_persons
 
     def extract_appearance_embedding(self, crop_bgr: Optional[np.ndarray]) -> Optional[np.ndarray]:
         """Extract L2-normalized upper/mid/lower HSV+BGR spatial appearance embedding."""

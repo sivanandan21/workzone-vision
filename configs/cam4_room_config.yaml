@@ -5,7 +5,7 @@ vexdet:
   model_name: "RFDETRLarge"
   target_classes:
     - "person"
-  confidence_threshold: 0.52
+  confidence_threshold: 0.45
   dedup_iou_threshold: 0.50
   blur_threshold: 100.0
   enable_clahe: true
