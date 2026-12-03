@@ -312,17 +312,38 @@ class VexdetOnnxDetector:
         return self._decode_onnx_outputs(outputs, orig_h, orig_w)
 
     def detect(self, frame_bgr: np.ndarray) -> DetectionBatch:
-        """Run VEXDET RF-DETR ONNX detection with low-light boost and optional TTA/WBF fusion."""
+        """Run VEXDET RF-DETR ONNX detection with 4:3 DVR un-squishing, low-light boost, and WBF."""
         orig_h, orig_w = frame_bgr.shape[:2]
         in_h, in_w = self._input_hw
-        if self._rfdetr_predictor is None and (orig_h > in_h or orig_w > in_w):
+        is_anamorphic_dvr = (
+            self._rfdetr_predictor is None
+            and orig_w == 960
+            and orig_h == 1080
+            and in_w == in_h
+            and in_h >= 400
+        )
+        lb_h = 0
+        lb_pad_y = 0
+        if is_anamorphic_dvr:
+            # 1080N DVR frames are 4:3 rooms squeezed into 960x1080; un-squish to exact 4:3 letterbox
+            lb_h = max(2, int(round(in_w * 0.75)) & ~1)
+            lb_pad_y = max(0, (in_h - lb_h) // 2)
+            resized_4x3 = cv2.resize(frame_bgr, (in_w, lb_h), interpolation=cv2.INTER_LINEAR)
+            work_bgr = np.full((in_h, in_w, 3), 114, dtype=np.uint8)
+            work_bgr[lb_pad_y : lb_pad_y + lb_h, 0:in_w] = resized_4x3
+            raw_luma = float(np.mean(resized_4x3[::4, ::4]))
+            dec_h, dec_w = in_h, in_w
+        elif self._rfdetr_predictor is None and (orig_h > in_h or orig_w > in_w):
             work_bgr = cv2.resize(frame_bgr, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
+            raw_luma = float(np.mean(work_bgr[::4, ::4]))
+            dec_h, dec_w = orig_h, orig_w
         else:
             work_bgr = frame_bgr
-        raw_luma = float(np.mean(work_bgr[::4, ::4]))
-        frame_rgb, blur_score = self.preprocess_bgr(work_bgr)
+            raw_luma = float(np.mean(work_bgr[::4, ::4]))
+            dec_h, dec_w = orig_h, orig_w
 
-        boxes, scores, cids, names = self._run_single_pass(frame_rgb, orig_h, orig_w)
+        frame_rgb, blur_score = self.preprocess_bgr(work_bgr)
+        boxes, scores, cids, names = self._run_single_pass(frame_rgb, dec_h, dec_w)
 
         is_low_light = bool(self.config.enable_low_light_fusion and raw_luma < self.config.low_light_threshold)
         if self.config.enable_tta or is_low_light:
@@ -332,11 +353,11 @@ class VexdetOnnxDetector:
                 raw_rgb = np.ascontiguousarray(np.fliplr(cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)))
                 aux_rgb = enhance_cctv_frame(raw_rgb, clip_limit=max(4.5, float(self.config.clahe_clip_limit)), tile_grid=self.config.clahe_tile_grid)
 
-            f_boxes, f_scores, f_cids, f_names = self._run_single_pass(aux_rgb, orig_h, orig_w)
+            f_boxes, f_scores, f_cids, f_names = self._run_single_pass(aux_rgb, dec_h, dec_w)
             if len(f_boxes) > 0:
                 unflipped = f_boxes.copy()
-                unflipped[:, 0] = float(orig_w) - f_boxes[:, 2]
-                unflipped[:, 2] = float(orig_w) - f_boxes[:, 0]
+                unflipped[:, 0] = float(dec_w) - f_boxes[:, 2]
+                unflipped[:, 2] = float(dec_w) - f_boxes[:, 0]
                 if len(boxes) > 0:
                     all_boxes = np.concatenate([boxes, unflipped], axis=0)
                     all_scores = np.concatenate([scores, f_scores], axis=0)
@@ -351,6 +372,21 @@ class VexdetOnnxDetector:
                     )
                 else:
                     boxes, scores, cids, names = unflipped, f_scores, f_cids, f_names
+
+        if is_anamorphic_dvr and len(boxes) > 0:
+            boxes = boxes.copy()
+            boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]] * (float(orig_w) / float(in_w)), 0.0, float(orig_w))
+            boxes[:, [1, 3]] = np.clip(
+                (boxes[:, [1, 3]] - float(lb_pad_y)) * (float(orig_h) / float(lb_h)),
+                0.0,
+                float(orig_h),
+            )
+            valid_h = (boxes[:, 3] - boxes[:, 1]) >= max(8.0, orig_h * 0.020)
+            if not np.all(valid_h):
+                boxes = boxes[valid_h]
+                scores = scores[valid_h]
+                cids = cids[valid_h]
+                names = [names[i] for i in range(len(names)) if valid_h[i]]
 
         boxes, scores, cids, names = deduplicate_detections(
             boxes=boxes,

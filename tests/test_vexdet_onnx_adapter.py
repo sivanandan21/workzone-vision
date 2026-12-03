@@ -415,3 +415,32 @@ def test_clarity_level51_resolution_and_live_face_boxes() -> None:
         face_boxes_with_labels=face_boxes,
     )
     assert rendered.shape == frame.shape
+
+
+def test_anamorphic_4x3_dvr_letterbox_unpads_correctly() -> None:
+    detector = VexdetOnnxDetector.__new__(VexdetOnnxDetector)
+    detector.config = VexdetEdgeConfig(
+        target_classes=["person"],
+        confidence_threshold=0.33,
+        dedup_iou_threshold=0.55,
+        enable_low_light_fusion=False,
+        input_size=(704, 704),
+    )
+    detector._input_hw = (704, 704)
+    detector._input_name = "images"
+    detector._rfdetr_predictor = None
+    detector.coco_person_class_id = 1
+    detector.class_id_to_name = {0: "person"}
+
+    class _MockOrt:
+        def run(self, _, __):
+            # Box centered in 704x704 canvas spanning the exact 4:3 letterbox band [y=88..616] -> height = 528/704 = 0.75
+            boxes = np.array([[[0.5, 0.5, 0.25, 0.75]]], dtype=np.float32)
+            logits = np.array([[[4.0, -4.0]]], dtype=np.float32)
+            return [boxes, logits]
+
+    detector._ort_session = _MockOrt()
+    dvr_frame = np.full((1080, 960, 3), 120, dtype=np.uint8)
+    batch = detector.detect(dvr_frame)
+    assert len(batch) == 1
+    assert batch.boxes_xyxy[0] == pytest.approx([360.0, 0.0, 600.0, 1080.0], abs=3.0)

@@ -139,13 +139,12 @@ class EdgePipelineProcessor:
         tracked = self.trackers[cam_id].update(frame_bgr, batch)
         live_face_boxes: List[Tuple[Tuple[float, ...], str]] = []
         if self.reid.identity_store is not None:
-            with self._state_lock:
-                live_face_boxes, _ = self.reid.recognize_and_train_live_frame(
-                    cam_id,
-                    frame_bgr,
-                    tracked,
-                    timestamp_epoch=packet.timestamp_epoch,
-                )
+            live_face_boxes, _ = self.reid.recognize_and_train_live_frame(
+                cam_id,
+                frame_bgr,
+                tracked,
+                timestamp_epoch=packet.timestamp_epoch,
+            )
         crossings = self.tripwires[cam_id].update(tracked, w, h, packet.timestamp_epoch)
 
         emitted: List[Dict[str, Any]] = []

@@ -39,10 +39,10 @@ class _BuiltinByteTracker:
 
     def __init__(
         self,
-        high_thresh: float = 0.40,
-        low_thresh: float = 0.15,
-        iou_thresh: float = 0.25,
-        max_lost_frames: int = 30,
+        high_thresh: float = 0.35,
+        low_thresh: float = 0.20,
+        iou_thresh: float = 0.22,
+        max_lost_frames: int = 45,
     ) -> None:
         self.high_thresh = high_thresh
         self.low_thresh = low_thresh
@@ -182,10 +182,22 @@ class IndependentCameraTracker:
         self._best_crops: Dict[int, Tuple[float, np.ndarray]] = {}
 
         try:
+            import inspect
             import supervision as sv
+
             byte_track_cls = getattr(sv, "ByteTrack", None)
             if byte_track_cls is not None:
-                self._sv_tracker = byte_track_cls()
+                sig = inspect.signature(byte_track_cls)
+                bt_kwargs = {}
+                for k, v in (
+                    ("track_activation_threshold", 0.35),
+                    ("lost_track_buffer", 45),
+                    ("minimum_matching_threshold", 0.80),
+                    ("minimum_consecutive_frames", 1),
+                ):
+                    if k in sig.parameters:
+                        bt_kwargs[k] = v
+                self._sv_tracker = byte_track_cls(**bt_kwargs)
             else:
                 self._builtin_tracker = _BuiltinByteTracker()
         except Exception:

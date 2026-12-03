@@ -152,8 +152,8 @@ def deduplicate_detections(
         if suppressed[idx]:
             continue
         keep_indices.append(int(idx))
-        # Suppress both high-IoU duplicates and partial upper/lower sub-boxes nested inside a full person box
-        nested = (contain[idx] >= 0.72) & (areas <= areas[idx] * 1.15)
+        # Suppress both high-IoU duplicates and deeply nested sub-boxes without deleting behind-desk people
+        nested = (contain[idx] >= 0.85) & (areas <= areas[idx] * 0.90)
         overlap = (ious[idx] >= iou_threshold) | nested
         suppressed |= overlap
 

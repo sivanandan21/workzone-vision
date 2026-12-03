@@ -102,8 +102,8 @@ class CrossingReIDMatcher:
         fd_path = Path(self.config.face_detector_onnx)
         fr_path = Path(self.config.face_recognizer_onnx)
         if fd_path.is_file() and fr_path.is_file() and hasattr(cv2, "FaceDetectorYN"):
-            # Score >= 0.50 prevents back-of-head/table false face boxes on ceiling CCTV
-            self._face_detector = cv2.FaceDetectorYN.create(str(fd_path), "", (320, 320), 0.50, 0.30, 5000)
+            # Score >= 0.54 reduces back-of-head/table false face boxes on ceiling CCTV
+            self._face_detector = cv2.FaceDetectorYN.create(str(fd_path), "", (320, 320), 0.54, 0.30, 5000)
             self._face_recognizer = cv2.FaceRecognizerSF.create(str(fr_path), "")
 
         reid_path = Path(self.config.appearance_reid_onnx)
@@ -229,10 +229,10 @@ class CrossingReIDMatcher:
         x1, y1, x2, y2 = [float(v) for v in box]
         bw = max(1.0, x2 - x1)
         bh = max(1.0, y2 - y1)
-        uy1 = max(0, int(round(y1)) - 2)
+        uy1 = max(0, int(round(y1)) - 4)
         ux1 = max(0, int(round(x1)))
         ux2 = min(img_w, int(round(x2)))
-        uy2 = min(img_h, int(round(y1 + bh * 0.48)) + 4)
+        uy2 = min(img_h, int(round(y1 + bh * 0.40)) + 4)
         crop = frame_bgr[uy1:uy2, ux1:ux2]
         if crop.size == 0 or crop.shape[0] < 24 or crop.shape[1] < 24:
             return None
@@ -263,6 +263,30 @@ class CrossingReIDMatcher:
             fh = float(best_face[3]) / scale_y
             if fw < 10.0 or fh < 10.0:
                 return None
+
+            # Reject hair/shirt hallucinations using YuNet 5-landmark geometry and ROI contrast (skip 5-float mocks)
+            if len(best_face) >= 14:
+                if fw < 13.0 or fh < 15.0:
+                    return None
+                bx_f, by_f, bw_f, bh_f = float(best_face[0]), float(best_face[1]), float(best_face[2]), float(best_face[3])
+                rx, ry, lx, ly, nx, ny = [float(v) for v in best_face[4:10]]
+                if max(ry, ly) > by_f + 0.72 * bh_f or min(ry, ly) < by_f - 0.10 * bh_f:
+                    return None
+                eye_dx = abs(lx - rx)
+                if eye_dx < 0.08 * bw_f or eye_dx > 0.88 * bw_f or abs(ly - ry) > 0.45 * bh_f:
+                    return None
+                if ny < min(ry, ly) - 0.08 * bh_f:
+                    return None
+                rx1 = max(0, int(round(bx_f)))
+                ry1 = max(0, int(round(by_f)))
+                rx2 = min(ww, int(round(bx_f + bw_f)))
+                ry2 = min(wh, int(round(by_f + bh_f)))
+                if rx2 <= rx1 + 4 or ry2 <= ry1 + 4:
+                    return None
+                face_roi = work[ry1:ry2, rx1:rx2]
+                if float(np.std(face_roi)) < 10.0:
+                    return None
+
             face_vec: Optional[np.ndarray] = None
             if embed_face and self._face_recognizer is not None:
                 aligned = self._face_recognizer.alignCrop(work, best_face)
@@ -406,7 +430,7 @@ class CrossingReIDMatcher:
                 else:
                     pending_prev = self._pending_obs.get(tkey)
                     next_obs_num = (int(pending_prev["obs_count"]) + 1) if pending_prev is not None else 1
-                    run_yunet = (next_obs_num <= 4) or (next_obs_num % 2 == 1)
+                    run_yunet = True
                     plan_by_tid[obj.track_id] = (None, run_yunet, True, next_obs_num)
 
             # Release global ownership immediately when a person leaves this camera's frame
@@ -476,6 +500,28 @@ class CrossingReIDMatcher:
                     claimed_faces.append((obj.track_id, fcx, fcy, hdist))
 
         # 3. Extract OSNet-AIN appearance embeddings outside the identity-map lock, throttled for low latency
+        is_overlapped: Dict[int, bool] = {}
+        for i, obj_a in enumerate(tracked_objects):
+            ba = obj_a.box_xyxy
+            area_a = max(1.0, float((ba[2] - ba[0]) * (ba[3] - ba[1])))
+            ov = False
+            for j, obj_b in enumerate(tracked_objects):
+                if i == j:
+                    continue
+                bb = obj_b.box_xyxy
+                ix1 = max(float(ba[0]), float(bb[0]))
+                iy1 = max(float(ba[1]), float(bb[1]))
+                ix2 = min(float(ba[2]), float(bb[2]))
+                iy2 = min(float(ba[3]), float(bb[3]))
+                if ix2 > ix1 and iy2 > iy1:
+                    inter = (ix2 - ix1) * (iy2 - iy1)
+                    area_b = max(1.0, float((bb[2] - bb[0]) * (bb[3] - bb[1])))
+                    iou = inter / max(1.0, area_a + area_b - inter)
+                    if iou >= 0.22 or (inter / area_a) >= 0.35:
+                        ov = True
+                        break
+            is_overlapped[obj_a.track_id] = ov
+
         per_track_app: Dict[int, Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]] = {}
         bound_app_budget = 1
         for obj in tracked_objects:
@@ -488,10 +534,14 @@ class CrossingReIDMatcher:
             if planned_pid is not None:
                 rec = self.identity_store.get_record(planned_pid)
                 last_refresh = self._last_app_refresh.get(tkey, 0.0)
-                want_app = (
-                    (rec is not None and len(rec.appearance_vectors) < 2 and (now - last_refresh) >= 6.0)
-                    or (now - last_refresh) >= 18.0
-                )
+                has_apps = rec is not None and len(rec.appearance_vectors) > 0
+                if is_overlapped.get(obj.track_id, False) and has_apps:
+                    want_app = False
+                else:
+                    want_app = (
+                        (rec is not None and len(rec.appearance_vectors) < 2 and (now - last_refresh) >= 4.0)
+                        or (now - last_refresh) >= 16.0
+                    )
                 need_app = want_app and bound_app_budget > 0
                 crop = self._extract_person_crop(frame_bgr, box) if (face_vec is not None or need_app) else None
                 app_vec = self.extract_appearance_embedding(crop) if (need_app and crop is not None) else None
@@ -506,7 +556,7 @@ class CrossingReIDMatcher:
                 has_cached_app = pending_prev is not None and pending_prev.get("app_vec") is not None
                 run_app = (
                     self._reid_ort is None
-                    or obs_seq in (1, 12, 25)
+                    or obs_seq in (1, 5, 10)
                     or not has_cached_app
                 )
                 app_vec = (
@@ -690,8 +740,11 @@ class CrossingReIDMatcher:
                         pending["best_face_score"] = det_score
                         pending["best_face_vec"] = face_vec
 
-                should_enroll = (pending["face_hits"] >= 2 and float(pending["best_face_score"]) >= 0.58) or (
-                    pending["obs_count"] >= 25 and float(obj.confidence) >= 0.55
+                should_enroll = (
+                    (pending["face_hits"] >= 1 and float(pending["best_face_score"]) >= 0.68)
+                    or (pending["face_hits"] >= 2 and float(pending["best_face_score"]) >= 0.58)
+                    or (pending["obs_count"] >= 10 and float(obj.confidence) >= 0.35)
+                    or (pending["obs_count"] >= 14)
                 )
                 if should_enroll:
                     recheck_pid, recheck_sim, _ = self.identity_store.match_best(

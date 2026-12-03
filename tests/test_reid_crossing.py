@@ -287,3 +287,38 @@ def test_global_uniqueness_prevents_same_person_in_both_cameras_simultaneously(t
     assert l2[7] != "Person A"
     assert l2[7] == "Person B"
     m.close()
+
+
+def test_fast_learning_and_landmark_false_face_rejection(tmp_path) -> None:
+    cfg = ReIDConfig(
+        strict_target_mode=False,
+        allow_unknown_fallback=True,
+        auto_enroll_from_live=True,
+        live_registry_db_path=str(tmp_path / "fast.db"),
+        live_crops_dir=str(tmp_path / "fast_crops"),
+    )
+    m = CrossingReIDMatcher(cfg)
+    m._reid_ort = None
+
+    # 1. Invalid 15-float YuNet hair hallucination (eyes below nose, uniform ROI) must be ignored cleanly
+    class _BadHairFD:
+        def setInputSize(self, sz):
+            self.sz = sz
+
+        def detect(self, img):
+            # [x, y, w, h, rx, ry, lx, ly, nx, ny, ..., score] with eyes at bottom & nose above eyes
+            return 1, np.array([[20, 20, 40, 48, 30, 58, 50, 58, 40, 30, 32, 62, 48, 62, 0.85]], dtype=np.float32)
+
+    m._face_detector = _BadHairFD()
+    f_plain = np.full((300, 400, 3), 60, dtype=np.uint8)
+    assert m._extract_face_in_box(f_plain, (40, 40, 140, 260)) is None
+
+    # 2. Occluded body-only track (confidence 0.38) learns cleanly within 10 frames instead of 25+
+    m._face_detector = None
+    f_occ = np.full((300, 400, 3), 70, dtype=np.uint8)
+    f_occ[60:220, 60:140] = cv2.resize(_solid_person_crop((200, 50, 50), (40, 40, 190)), (80, 160))
+    t_occ = TrackedObject("cam_1", 42, np.array([60, 60, 140, 220], np.float32), (100.0, 220.0), 0.38, "person")
+    for idx in range(10):
+        _, lbls = m.recognize_and_train_live_frame("cam_1", f_occ, [t_occ], timestamp_epoch=200.0 + idx * 0.1)
+    assert lbls.get(42) == "Person A"
+    m.close()
