@@ -7,9 +7,15 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 import cv2
 import numpy as np
+
+
+def _max_same_shape_cosine(vec: np.ndarray, refs: Sequence[np.ndarray]) -> Optional[float]:
+    """Return max dot-product similarity across stored vectors matching vec's dimensionality."""
+    same_shape = [float(np.dot(vec, ref)) for ref in refs if ref.shape == vec.shape]
+    return max(same_shape) if same_shape else None
 
 
 def index_to_person_label(index: int) -> Tuple[str, str]:
@@ -171,10 +177,9 @@ class PersistentIdentityStore:
             if face_vec is not None:
                 face_scores: List[Tuple[str, float]] = []
                 for rec in candidates:
-                    if not rec.face_vectors:
-                        continue
-                    sim = max(float(np.dot(face_vec, ref)) for ref in rec.face_vectors)
-                    face_scores.append((rec.person_id, sim))
+                    sim = _max_same_shape_cosine(face_vec, rec.face_vectors)
+                    if sim is not None:
+                        face_scores.append((rec.person_id, sim))
                 if face_scores:
                     face_scores.sort(key=lambda x: x[1], reverse=True)
                     best_pid, best_sim = face_scores[0]
@@ -183,24 +188,41 @@ class PersistentIdentityStore:
                     if best_sim >= face_threshold and (len(face_scores) == 1 or margin >= 0.03):
                         return best_pid, best_sim, "live_face"
 
+            # 1b. Multi-modal face + deep OSNet-AIN hybrid (handles tilted/looking-down CCTV angles)
+            if face_vec is not None and app_vec is not None:
+                hybrid_scores: List[Tuple[str, float]] = []
+                for rec in candidates:
+                    if rec.person_id in other_active:
+                        continue
+                    fsim = _max_same_shape_cosine(face_vec, rec.face_vectors)
+                    asim = _max_same_shape_cosine(app_vec, rec.appearance_vectors)
+                    if fsim is not None and asim is not None and fsim >= 0.29 and asim >= 0.62:
+                        hybrid_scores.append((rec.person_id, 0.55 * fsim + 0.45 * asim))
+                if hybrid_scores:
+                    hybrid_scores.sort(key=lambda x: x[1], reverse=True)
+                    best_pid, best_hyb = hybrid_scores[0]
+                    second_hyb = hybrid_scores[1][1] if len(hybrid_scores) > 1 else 0.0
+                    if best_hyb >= 0.47 and (len(hybrid_scores) == 1 or (best_hyb - second_hyb) >= 0.03):
+                        return best_pid, best_hyb, "hybrid_face_app"
+
             # 2. Cross-camera departure handoff & recent-session appearance continuity
             if app_vec is not None:
                 handoff_scores: List[Tuple[str, float]] = []
                 app_scores: List[Tuple[str, float]] = []
                 for rec in candidates:
-                    if not rec.appearance_vectors:
-                        continue
                     if (now - rec.last_seen_epoch) > recent_window_seconds:
                         continue
                     # Do not match appearance across rooms while that person is still visible in the other room
                     if rec.person_id in other_active:
                         continue
                     # Reject appearance match if a visible face clearly contradicts stored faces
-                    if face_vec is not None and rec.face_vectors:
-                        max_face_sim = max(float(np.dot(face_vec, ref)) for ref in rec.face_vectors)
-                        if max_face_sim < max(0.28, face_threshold - 0.14):
+                    if face_vec is not None:
+                        max_face_sim = _max_same_shape_cosine(face_vec, rec.face_vectors)
+                        if max_face_sim is not None and max_face_sim < max(0.28, face_threshold - 0.14):
                             continue
-                    sim = max(float(np.dot(app_vec, ref)) for ref in rec.appearance_vectors)
+                    sim = _max_same_shape_cosine(app_vec, rec.appearance_vectors)
+                    if sim is None:
+                        continue
                     if (
                         camera_id
                         and rec.last_camera_id
@@ -342,8 +364,8 @@ class PersistentIdentityStore:
                 and len(rec.face_vectors) < self.MAX_FACE_EXEMPLARS
             ):
                 f_arr = np.asarray(face_vec, dtype=np.float32).flatten()
-                max_sim = max((float(np.dot(f_arr, ref)) for ref in rec.face_vectors), default=0.0)
-                if not rec.face_vectors or (0.45 <= max_sim < 0.88):
+                max_sim = _max_same_shape_cosine(f_arr, rec.face_vectors)
+                if max_sim is None or (0.45 <= max_sim < 0.88):
                     added_face = True
                     rec.face_vectors.append(f_arr)
                     rec.samples_count += 1
@@ -353,8 +375,8 @@ class PersistentIdentityStore:
                 len(rec.appearance_vectors) < 4 or (now - rec.last_app_saved_epoch) >= 20.0
             ):
                 a_arr = np.asarray(app_vec, dtype=np.float32).flatten()
-                max_app = max((float(np.dot(a_arr, ref)) for ref in rec.appearance_vectors), default=0.0)
-                if not rec.appearance_vectors or max_app < 0.94 or (now - rec.last_app_saved_epoch) >= 60.0:
+                max_app = _max_same_shape_cosine(a_arr, rec.appearance_vectors)
+                if max_app is None or max_app < 0.94 or (now - rec.last_app_saved_epoch) >= 60.0:
                     added_app = True
                     rec.appearance_vectors.append(a_arr)
                     rec.last_app_saved_epoch = now

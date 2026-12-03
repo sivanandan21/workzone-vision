@@ -96,8 +96,8 @@ class CrossingReIDMatcher:
         fd_path = Path(self.config.face_detector_onnx)
         fr_path = Path(self.config.face_recognizer_onnx)
         if fd_path.is_file() and fr_path.is_file() and hasattr(cv2, "FaceDetectorYN"):
-            # Lower score_threshold from default 0.90 so distant/CCTV faces are reliably captured
-            self._face_detector = cv2.FaceDetectorYN.create(str(fd_path), "", (320, 320), 0.38, 0.30, 5000)
+            # Score >= 0.50 prevents back-of-head/table false face boxes on ceiling CCTV
+            self._face_detector = cv2.FaceDetectorYN.create(str(fd_path), "", (320, 320), 0.50, 0.30, 5000)
             self._face_recognizer = cv2.FaceRecognizerSF.create(str(fr_path), "")
 
         reid_path = Path(self.config.appearance_reid_onnx)
@@ -222,11 +222,10 @@ class CrossingReIDMatcher:
         x1, y1, x2, y2 = [float(v) for v in box]
         bw = max(1.0, x2 - x1)
         bh = max(1.0, y2 - y1)
-        pad_x = max(2, int(round(bw * 0.02)))
-        ux1 = max(0, int(round(x1)) - pad_x)
-        uy1 = max(0, int(round(y1)) - 4)
-        ux2 = min(img_w, int(round(x2)) + pad_x)
-        uy2 = min(img_h, int(round(y1 + bh * 0.58)) + 4)
+        uy1 = max(0, int(round(y1)) - 2)
+        ux1 = max(0, int(round(x1)))
+        ux2 = min(img_w, int(round(x2)))
+        uy2 = min(img_h, int(round(y1 + bh * 0.48)) + 4)
         crop = frame_bgr[uy1:uy2, ux1:ux2]
         if crop.size == 0 or crop.shape[0] < 24 or crop.shape[1] < 24:
             return None
@@ -355,10 +354,37 @@ class CrossingReIDMatcher:
                     # Two simultaneous boxes in the same camera cannot hold the same identity
                     self._track_to_person.pop(tkey, None)
 
+        # Extract faces once per track and prevent two overlapping person boxes from stealing the same face
+        per_track_face: Dict[int, Optional[Tuple[Tuple[float, float, float, float], float, Optional[np.ndarray]]]] = {}
+        claimed_faces: List[Tuple[int, float, float, float]] = []  # (track_id, fcx, fcy, head_dist)
+        for obj in tracked_objects:
+            box = tuple(float(v) for v in obj.box_xyxy)
+            ff = self._extract_face_in_box(frame_bgr, box)
+            per_track_face[obj.track_id] = ff
+            if ff is not None:
+                fbox, _, _ = ff
+                fcx = 0.5 * (fbox[0] + fbox[2])
+                fcy = 0.5 * (fbox[1] + fbox[3])
+                hx = 0.5 * (box[0] + box[2])
+                hy = box[1] + 0.16 * max(1.0, box[3] - box[1])
+                hdist = float(np.hypot(fcx - hx, fcy - hy))
+                dup_owner: Optional[int] = None
+                for i, (other_tid, ocx, ocy, odist) in enumerate(claimed_faces):
+                    if np.hypot(fcx - ocx, fcy - ocy) < 28.0:
+                        if hdist < odist:
+                            per_track_face[other_tid] = None
+                            claimed_faces[i] = (obj.track_id, fcx, fcy, hdist)
+                        else:
+                            per_track_face[obj.track_id] = None
+                        dup_owner = other_tid
+                        break
+                if dup_owner is None:
+                    claimed_faces.append((obj.track_id, fcx, fcy, hdist))
+
         for obj in tracked_objects:
             tkey = (camera_id, obj.track_id)
             box = tuple(float(v) for v in obj.box_xyxy)
-            found_face = self._extract_face_in_box(frame_bgr, box)
+            found_face = per_track_face.get(obj.track_id)
             fbox = found_face[0] if found_face else None
             det_score = found_face[1] if found_face else 0.0
             face_vec = found_face[2] if found_face else None

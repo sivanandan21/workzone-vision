@@ -61,6 +61,24 @@ def test_deduplicate_overlapping_boxes() -> None:
     assert len(d_boxes) == 2
     assert float(d_scores[0]) == pytest.approx(0.92)
 
+    # Nested smaller partial torso box inside a full-person box must also be suppressed
+    nested_boxes = np.array(
+        [
+            [490, 60, 630, 820],   # Full walking person (0.95)
+            [505, 180, 545, 345],  # Partial upper sub-box inside full person (0.53)
+        ],
+        dtype=np.float32,
+    )
+    n_boxes, n_scores, _, _ = deduplicate_detections(
+        nested_boxes,
+        np.array([0.95, 0.53], dtype=np.float32),
+        np.array([0, 0], dtype=np.int32),
+        ["person", "person"],
+        iou_threshold=0.50,
+    )
+    assert len(n_boxes) == 1
+    assert float(n_scores[0]) == pytest.approx(0.95)
+
 
 def test_decode_rfdetr_onnx_outputs() -> None:
     # Construct adapter bypassing file check to test ONNX tensor decoding directly

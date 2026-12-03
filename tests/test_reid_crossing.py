@@ -201,4 +201,21 @@ def test_cross_camera_person_a_handoff_does_not_create_person_b(tmp_path) -> Non
 
     assert l2[55] == "Person A"
     assert len(m.identity_store.list_records()) == 1
+
+    # Hybrid face + appearance matching handles tilted face scores (0.33 face + 0.70 OSNet)
+    fa = np.zeros((128,), dtype=np.float32)
+    fa[0] = 1.0
+    aa = np.zeros((512,), dtype=np.float32)
+    aa[0] = 1.0
+    m.identity_store.record_observation("PERSON_A", face_vec=fa, face_score=0.80, app_vec=aa, camera_id="cam_2")
+
+    f_tilt = np.zeros((128,), dtype=np.float32)
+    f_tilt[0] = 0.34
+    f_tilt[1] = float(np.sqrt(1.0 - 0.34 ** 2))
+    a_tilt = np.zeros((512,), dtype=np.float32)
+    a_tilt[0] = 0.70
+    a_tilt[1] = float(np.sqrt(1.0 - 0.70 ** 2))
+    hyb_pid, _, hyb_method = m.identity_store.match_best(face_vec=f_tilt, app_vec=a_tilt, camera_id="cam_2")
+    assert hyb_pid == "PERSON_A"
+    assert hyb_method == "hybrid_face_app"
     m.close()

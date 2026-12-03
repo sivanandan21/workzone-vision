@@ -139,13 +139,22 @@ def deduplicate_detections(
     order = np.argsort(-scores)
     keep_indices: List[int] = []
     ious = compute_iou_matrix(boxes, boxes)
+    areas = np.maximum(0.0, boxes[:, 2] - boxes[:, 0]) * np.maximum(0.0, boxes[:, 3] - boxes[:, 1])
+    ix1 = np.maximum(boxes[:, None, 0], boxes[None, :, 0])
+    iy1 = np.maximum(boxes[:, None, 1], boxes[None, :, 1])
+    ix2 = np.minimum(boxes[:, None, 2], boxes[None, :, 2])
+    iy2 = np.minimum(boxes[:, None, 3], boxes[None, :, 3])
+    inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+    contain = (inter / np.maximum(1e-6, np.minimum(areas[:, None], areas[None, :]))).astype(np.float32)
 
     suppressed = np.zeros(len(boxes), dtype=bool)
     for idx in order:
         if suppressed[idx]:
             continue
         keep_indices.append(int(idx))
-        overlap = ious[idx] >= iou_threshold
+        # Suppress both high-IoU duplicates and partial upper/lower sub-boxes nested inside a full person box
+        nested = (contain[idx] >= 0.72) & (areas <= areas[idx] * 1.15)
+        overlap = (ious[idx] >= iou_threshold) | nested
         suppressed |= overlap
 
     kept = np.array(keep_indices, dtype=np.int32)
