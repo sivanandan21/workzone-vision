@@ -157,9 +157,9 @@ class PersistentIdentityStore:
         active_other_cam_pids: Optional[Set[str]] = None,
         face_threshold: float = 0.42,
         appearance_threshold: float = 0.68,
-        handoff_appearance_threshold: float = 0.46,
+        handoff_appearance_threshold: float = 0.64,
         recent_window_seconds: float = 21600.0,
-        handoff_window_seconds: float = 25.0,
+        handoff_window_seconds: float = 12.0,
         now_epoch: Optional[float] = None,
         camera_id: str = "",
     ) -> Tuple[Optional[str], float, str]:
@@ -167,9 +167,10 @@ class PersistentIdentityStore:
         now = time.time() if now_epoch is None else float(now_epoch)
         excluded = excluded_person_ids or set()
         other_active = active_other_cam_pids or set()
+        blocked = excluded | other_active
 
         with self._lock:
-            candidates = [r for r in self._records.values() if r.person_id not in excluded]
+            candidates = [r for r in self._records.values() if r.person_id not in blocked]
             if not candidates:
                 return None, 0.0, "empty"
 
@@ -185,24 +186,22 @@ class PersistentIdentityStore:
                     best_pid, best_sim = face_scores[0]
                     second_sim = face_scores[1][1] if len(face_scores) > 1 else 0.0
                     margin = best_sim - second_sim
-                    if best_sim >= face_threshold and (len(face_scores) == 1 or margin >= 0.03):
+                    if best_sim >= face_threshold and (len(face_scores) == 1 or margin >= 0.04):
                         return best_pid, best_sim, "live_face"
 
             # 1b. Multi-modal face + deep OSNet-AIN hybrid (handles tilted/looking-down CCTV angles)
             if face_vec is not None and app_vec is not None:
                 hybrid_scores: List[Tuple[str, float]] = []
                 for rec in candidates:
-                    if rec.person_id in other_active:
-                        continue
                     fsim = _max_same_shape_cosine(face_vec, rec.face_vectors)
                     asim = _max_same_shape_cosine(app_vec, rec.appearance_vectors)
-                    if fsim is not None and asim is not None and fsim >= 0.29 and asim >= 0.62:
+                    if fsim is not None and asim is not None and fsim >= 0.38 and asim >= 0.72:
                         hybrid_scores.append((rec.person_id, 0.55 * fsim + 0.45 * asim))
                 if hybrid_scores:
                     hybrid_scores.sort(key=lambda x: x[1], reverse=True)
                     best_pid, best_hyb = hybrid_scores[0]
                     second_hyb = hybrid_scores[1][1] if len(hybrid_scores) > 1 else 0.0
-                    if best_hyb >= 0.47 and (len(hybrid_scores) == 1 or (best_hyb - second_hyb) >= 0.03):
+                    if best_hyb >= 0.55 and (len(hybrid_scores) == 1 or (best_hyb - second_hyb) >= 0.04):
                         return best_pid, best_hyb, "hybrid_face_app"
 
             # 2. Cross-camera departure handoff & recent-session appearance continuity
@@ -212,13 +211,10 @@ class PersistentIdentityStore:
                 for rec in candidates:
                     if (now - rec.last_seen_epoch) > recent_window_seconds:
                         continue
-                    # Do not match appearance across rooms while that person is still visible in the other room
-                    if rec.person_id in other_active:
-                        continue
                     # Reject appearance match if a visible face clearly contradicts stored faces
                     if face_vec is not None:
                         max_face_sim = _max_same_shape_cosine(face_vec, rec.face_vectors)
-                        if max_face_sim is not None and max_face_sim < max(0.28, face_threshold - 0.14):
+                        if max_face_sim is not None and max_face_sim < max(0.36, face_threshold - 0.14):
                             continue
                     sim = _max_same_shape_cosine(app_vec, rec.appearance_vectors)
                     if sim is None:
@@ -309,7 +305,7 @@ class PersistentIdentityStore:
                     """,
                     (next_seq, person_id, display_name, now, now, camera_id, 1),
                 )
-                if face_vec is not None and face_score >= 0.54:
+                if face_vec is not None and face_score >= 0.58:
                     f_arr = np.asarray(face_vec, dtype=np.float32).flatten()
                     self._insert_embedding(person_id, "face", f_arr, face_score, now)
                     face_list.append(f_arr)
@@ -360,12 +356,12 @@ class PersistentIdentityStore:
             if (
                 allow_face_save
                 and face_vec is not None
-                and face_score >= 0.54
+                and face_score >= 0.58
                 and len(rec.face_vectors) < self.MAX_FACE_EXEMPLARS
             ):
                 f_arr = np.asarray(face_vec, dtype=np.float32).flatten()
                 max_sim = _max_same_shape_cosine(f_arr, rec.face_vectors)
-                if max_sim is None or (0.45 <= max_sim < 0.88):
+                if max_sim is None or (0.50 <= max_sim < 0.88):
                     added_face = True
                     rec.face_vectors.append(f_arr)
                     rec.samples_count += 1

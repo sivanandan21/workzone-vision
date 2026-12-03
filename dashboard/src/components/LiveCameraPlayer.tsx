@@ -141,10 +141,10 @@ export function LiveCameraPlayer({
             if (sourceBuffer.buffered.length > 0) {
               const end = sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1);
               const lag = end - v.currentTime;
-              if (lag > 0.75) {
-                v.currentTime = Math.max(0, end - 0.06);
+              if (lag > 0.32) {
+                v.currentTime = Math.max(0, end - 0.03);
                 v.playbackRate = 1.0;
-              } else if (lag > 0.30) {
+              } else if (lag > 0.16) {
                 v.playbackRate = 1.15;
               } else if (v.playbackRate !== 1.0) {
                 v.playbackRate = 1.0;

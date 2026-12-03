@@ -142,7 +142,8 @@ class VexdetOnnxDetector:
 
     def preprocess_bgr(self, frame_bgr: np.ndarray) -> Tuple[np.ndarray, float]:
         """Convert BGR->RGB, evaluate Laplacian blur score, and apply optional CLAHE."""
-        blur_score = compute_blur_score(frame_bgr)
+        blur_sample = frame_bgr[::2, ::2] if (frame_bgr.shape[0] >= 120 and frame_bgr.shape[1] >= 120) else frame_bgr
+        blur_score = compute_blur_score(blur_sample)
         frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         if self.config.enable_clahe:
             frame_rgb = enhance_cctv_frame(

@@ -202,7 +202,7 @@ def test_cross_camera_person_a_handoff_does_not_create_person_b(tmp_path) -> Non
     assert l2[55] == "Person A"
     assert len(m.identity_store.list_records()) == 1
 
-    # Hybrid face + appearance matching handles tilted face scores (0.33 face + 0.70 OSNet)
+    # Hybrid face + appearance matching handles tilted face scores (0.40 face + 0.75 OSNet)
     fa = np.zeros((128,), dtype=np.float32)
     fa[0] = 1.0
     aa = np.zeros((512,), dtype=np.float32)
@@ -210,12 +210,80 @@ def test_cross_camera_person_a_handoff_does_not_create_person_b(tmp_path) -> Non
     m.identity_store.record_observation("PERSON_A", face_vec=fa, face_score=0.80, app_vec=aa, camera_id="cam_2")
 
     f_tilt = np.zeros((128,), dtype=np.float32)
-    f_tilt[0] = 0.34
-    f_tilt[1] = float(np.sqrt(1.0 - 0.34 ** 2))
+    f_tilt[0] = 0.40
+    f_tilt[1] = float(np.sqrt(1.0 - 0.40 ** 2))
     a_tilt = np.zeros((512,), dtype=np.float32)
-    a_tilt[0] = 0.70
-    a_tilt[1] = float(np.sqrt(1.0 - 0.70 ** 2))
+    a_tilt[0] = 0.75
+    a_tilt[1] = float(np.sqrt(1.0 - 0.75 ** 2))
     hyb_pid, _, hyb_method = m.identity_store.match_best(face_vec=f_tilt, app_vec=a_tilt, camera_id="cam_2")
     assert hyb_pid == "PERSON_A"
     assert hyb_method == "hybrid_face_app"
+
+    # Stranger with 0.44 face similarity + 0.62 appearance when Person A leaves MUST NOT steal Person A
+    f_stranger = np.zeros((128,), dtype=np.float32)
+    f_stranger[0] = 0.44
+    f_stranger[2] = float(np.sqrt(1.0 - 0.44 ** 2))
+    a_stranger = np.zeros((512,), dtype=np.float32)
+    a_stranger[0] = 0.62
+    a_stranger[2] = float(np.sqrt(1.0 - 0.62 ** 2))
+    steal_pid, _, steal_method = m.identity_store.match_best(
+        face_vec=f_stranger,
+        app_vec=a_stranger,
+        face_threshold=0.52,
+        appearance_threshold=0.84,
+        handoff_appearance_threshold=0.64,
+        handoff_window_seconds=12.0,
+        now_epoch=130.0,
+        camera_id="cam_2",
+    )
+    assert steal_pid is None
+    assert steal_method == "unmatched"
+    m.close()
+
+
+def test_global_uniqueness_prevents_same_person_in_both_cameras_simultaneously(tmp_path) -> None:
+    cfg = ReIDConfig(
+        strict_target_mode=False,
+        allow_unknown_fallback=True,
+        auto_enroll_from_live=True,
+        live_registry_db_path=str(tmp_path / "unique.db"),
+        live_crops_dir=str(tmp_path / "unique_crops"),
+        face_match_threshold=0.42,
+    )
+    m = CrossingReIDMatcher(cfg)
+
+    class _FD:
+        def setInputSize(self, sz):
+            self.sz = sz
+
+        def detect(self, img):
+            return 1, np.array([[12.0, 8.0, 24.0, 28.0, 0.92]], dtype=np.float32)
+
+    class _FR:
+        def alignCrop(self, img, face):
+            return img
+
+        def feature(self, aligned):
+            # Intentionally return identical vector so only global uniqueness keeps cam_1 & cam_2 distinct
+            out = np.zeros((1, 128), dtype=np.float32)
+            out[0, 0] = 1.0
+            return out
+
+    m._face_detector = _FD()
+    m._face_recognizer = _FR()
+    m._reid_ort = None
+
+    frame1 = np.full((300, 400, 3), 80, dtype=np.uint8)
+    t1 = TrackedObject("cam_1", 1, np.array([40, 40, 140, 260], np.float32), (90.0, 260.0), 0.92, "person")
+    for idx in range(3):
+        _, l1 = m.recognize_and_train_live_frame("cam_1", frame1, [t1], timestamp_epoch=100.0 + idx * 0.1)
+    assert l1[1] == "Person A"
+
+    # While Person A is actively visible on cam_1, cam_2 must NOT assign Person A to a simultaneous box
+    frame2 = np.full((300, 400, 3), 90, dtype=np.uint8)
+    t2 = TrackedObject("cam_2", 7, np.array([150, 40, 250, 260], np.float32), (200.0, 260.0), 0.92, "person")
+    for idx in range(3):
+        _, l2 = m.recognize_and_train_live_frame("cam_2", frame2, [t2], timestamp_epoch=100.3 + idx * 0.1)
+    assert l2[7] != "Person A"
+    assert l2[7] == "Person B"
     m.close()

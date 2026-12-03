@@ -12,7 +12,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from edge.src.config import ReIDConfig
-from edge.src.identity_store import PersistentIdentityRecord, PersistentIdentityStore
+from edge.src.identity_store import PersistentIdentityRecord, PersistentIdentityStore, _max_same_shape_cosine
 from edge.src.tracker import TrackedObject
 
 
@@ -56,9 +56,15 @@ class CrossingReIDMatcher:
         self._pending_obs: Dict[Tuple[str, int], Dict[str, Any]] = {}
         self._last_app_refresh: Dict[Tuple[str, int], float] = {}
         self._active_pids_by_cam: Dict[str, Tuple[Set[str], float]] = {}
+        self._active_owner_by_pid: Dict[str, Tuple[str, int, float, float]] = {}
+        self._pid_lock_time: Dict[Tuple[str, int], float] = {}
+        self._track_face_cache: Dict[Tuple[str, int], Tuple[float, float, float, float, float]] = {}
+        self._bound_frame_count: Dict[Tuple[str, int], int] = {}
+        self._track_face_mismatch: Dict[Tuple[str, int], int] = {}
         self._next_anon_num = 1
         self._face_lock = threading.Lock()
         self._reid_lock = threading.Lock()
+        self._live_state_lock = threading.RLock()
         self.identity_store: Optional[PersistentIdentityStore] = None
 
         self._load_optional_models()
@@ -214,8 +220,9 @@ class CrossingReIDMatcher:
         self,
         frame_bgr: np.ndarray,
         box: Tuple[float, ...],
+        embed_face: bool = True,
     ) -> Optional[Tuple[Tuple[float, float, float, float], float, Optional[np.ndarray]]]:
-        """Detect and embed the sharpest visible face strictly inside a person box."""
+        """Detect and optionally embed the sharpest visible face strictly inside a person box."""
         if self._face_detector is None or frame_bgr is None or frame_bgr.size == 0:
             return None
         img_h, img_w = frame_bgr.shape[:2]
@@ -257,7 +264,7 @@ class CrossingReIDMatcher:
             if fw < 10.0 or fh < 10.0:
                 return None
             face_vec: Optional[np.ndarray] = None
-            if self._face_recognizer is not None:
+            if embed_face and self._face_recognizer is not None:
                 aligned = self._face_recognizer.alignCrop(work, best_face)
                 feat = self._face_recognizer.feature(aligned).flatten().astype(np.float32)
                 face_vec = _l2_normalize(feat)
@@ -319,6 +326,22 @@ class CrossingReIDMatcher:
 
         return face_boxes, updated_persons
 
+    def _active_other_cam_set(self, camera_id: str, now: float) -> Set[str]:
+        active: Set[str] = set()
+        for other_cam, (pids_set, ts_val) in list(self._active_pids_by_cam.items()):
+            if other_cam != camera_id and (now - ts_val) <= 2.5:
+                active.update(pids_set)
+        for pid, owner in list(self._active_owner_by_pid.items()):
+            if owner[0] != camera_id and (now - owner[3]) <= 2.5:
+                active.add(pid)
+        return active
+
+    def _evict_track_binding(self, tkey: Tuple[str, int]) -> None:
+        self._track_to_person.pop(tkey, None)
+        self._pid_lock_time.pop(tkey, None)
+        self._bound_frame_count.pop(tkey, None)
+        self._track_face_mismatch.pop(tkey, None)
+
     def recognize_and_train_live_frame(
         self,
         camera_id: str,
@@ -331,35 +354,106 @@ class CrossingReIDMatcher:
             return [], {}
 
         now = time.time() if timestamp_epoch is None else float(timestamp_epoch)
+        live_face_thresh = max(0.52, self.config.face_match_threshold + 0.10)
+        app_thresh = 0.84 if self._reid_ort is not None else max(0.74, self.config.appearance_match_threshold + 0.08)
+        handoff_thresh = 0.64 if self._reid_ort is not None else 0.70
+        handoff_window = 12.0
+
         used_pids_in_cam: Set[str] = set()
-        active_other_cam_pids: Set[str] = set()
-        for other_cam, (pids_set, ts_val) in list(self._active_pids_by_cam.items()):
-            if other_cam != camera_id and (now - ts_val) <= 2.0:
-                active_other_cam_pids.update(pids_set)
+        plan_by_tid: Dict[int, Tuple[Optional[str], bool, bool, int]] = {}
 
-        resolved_labels: Dict[int, str] = {}
-        face_boxes: List[Tuple[Tuple[float, ...], str]] = []
-        app_thresh = 0.76 if self._reid_ort is not None else max(0.74, self.config.appearance_match_threshold + 0.08)
-        handoff_thresh = 0.45 if self._reid_ort is not None else 0.70
+        with self._live_state_lock:
+            # 1. Reserve locked identities for this camera and resolve any cross-camera collision first
+            for obj in tracked_objects:
+                tkey = (camera_id, obj.track_id)
+                bound = self._track_to_person.get(tkey)
+                pid: Optional[str] = None
+                if bound is not None:
+                    pid = bound[0]
+                    owner = self._active_owner_by_pid.get(pid)
+                    if owner is not None and owner[0] != camera_id and (now - owner[3]) <= 2.5:
+                        my_lock = self._pid_lock_time.get(tkey, now)
+                        if owner[2] <= my_lock:
+                            self._evict_track_binding(tkey)
+                            pid = None
+                        else:
+                            self._active_owner_by_pid[pid] = (camera_id, obj.track_id, my_lock, now)
+                    if pid is not None:
+                        if pid not in used_pids_in_cam:
+                            used_pids_in_cam.add(pid)
+                            self._active_owner_by_pid[pid] = (
+                                camera_id,
+                                obj.track_id,
+                                self._pid_lock_time.get(tkey, now),
+                                now,
+                            )
+                        else:
+                            # Two simultaneous boxes in the same camera cannot hold the same identity
+                            self._evict_track_binding(tkey)
+                            pid = None
 
-        # Reserve permanent identities already locked to visible tracks in this frame first
+                if pid is not None:
+                    bcount = self._bound_frame_count.get(tkey, 0) + 1
+                    self._bound_frame_count[tkey] = bcount
+                    rec = self.identity_store.get_record(pid)
+                    embed_face = (
+                        (rec is not None and not rec.face_vectors and (bcount % 4 == 1))
+                        or (rec is not None and len(rec.face_vectors) < 5 and (bcount % 6 == 1))
+                        or (bcount % 30 == 0)
+                    )
+                    run_yunet = embed_face or (bcount % 3 == 1)
+                    plan_by_tid[obj.track_id] = (pid, run_yunet, embed_face, bcount)
+                else:
+                    pending_prev = self._pending_obs.get(tkey)
+                    next_obs_num = (int(pending_prev["obs_count"]) + 1) if pending_prev is not None else 1
+                    run_yunet = (next_obs_num <= 4) or (next_obs_num % 2 == 1)
+                    plan_by_tid[obj.track_id] = (None, run_yunet, True, next_obs_num)
+
+            # Release global ownership immediately when a person leaves this camera's frame
+            for opid, oinfo in list(self._active_owner_by_pid.items()):
+                if oinfo[0] == camera_id and opid not in used_pids_in_cam:
+                    self._active_owner_by_pid.pop(opid, None)
+            self._active_pids_by_cam[camera_id] = (set(used_pids_in_cam), now)
+
+        # 2. Extract / project faces and deduplicate overlapping person boxes claiming the same face
+        per_track_face: Dict[int, Optional[Tuple[Tuple[float, float, float, float], float, Optional[np.ndarray]]]] = {}
+        claimed_faces: List[Tuple[int, float, float, float]] = []
         for obj in tracked_objects:
             tkey = (camera_id, obj.track_id)
-            bound = self._track_to_person.get(tkey)
-            if bound is not None:
-                pid = bound[0]
-                if pid not in used_pids_in_cam:
-                    used_pids_in_cam.add(pid)
-                else:
-                    # Two simultaneous boxes in the same camera cannot hold the same identity
-                    self._track_to_person.pop(tkey, None)
-
-        # Extract faces once per track and prevent two overlapping person boxes from stealing the same face
-        per_track_face: Dict[int, Optional[Tuple[Tuple[float, float, float, float], float, Optional[np.ndarray]]]] = {}
-        claimed_faces: List[Tuple[int, float, float, float]] = []  # (track_id, fcx, fcy, head_dist)
-        for obj in tracked_objects:
             box = tuple(float(v) for v in obj.box_xyxy)
-            ff = self._extract_face_in_box(frame_bgr, box)
+            _, run_yunet, embed_face, _ = plan_by_tid[obj.track_id]
+            ff: Optional[Tuple[Tuple[float, float, float, float], float, Optional[np.ndarray]]] = None
+            if run_yunet:
+                ff = self._extract_face_in_box(frame_bgr, box, embed_face=embed_face)
+                if ff is not None:
+                    fbox, det_score, _ = ff
+                    bw = max(1.0, box[2] - box[0])
+                    bh = max(1.0, box[3] - box[1])
+                    self._track_face_cache[tkey] = (
+                        (fbox[0] - box[0]) / bw,
+                        (fbox[1] - box[1]) / bh,
+                        (fbox[2] - box[0]) / bw,
+                        (fbox[3] - box[1]) / bh,
+                        det_score,
+                    )
+                else:
+                    self._track_face_cache.pop(tkey, None)
+            else:
+                cached = self._track_face_cache.get(tkey)
+                if cached is not None:
+                    bw = max(1.0, box[2] - box[0])
+                    bh = max(1.0, box[3] - box[1])
+                    ff = (
+                        (
+                            box[0] + cached[0] * bw,
+                            box[1] + cached[1] * bh,
+                            box[0] + cached[2] * bw,
+                            box[1] + cached[3] * bh,
+                        ),
+                        cached[4],
+                        None,
+                    )
+
             per_track_face[obj.track_id] = ff
             if ff is not None:
                 fbox, _, _ = ff
@@ -381,194 +475,284 @@ class CrossingReIDMatcher:
                 if dup_owner is None:
                     claimed_faces.append((obj.track_id, fcx, fcy, hdist))
 
+        # 3. Extract OSNet-AIN appearance embeddings outside the identity-map lock, throttled for low latency
+        per_track_app: Dict[int, Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]] = {}
+        bound_app_budget = 1
         for obj in tracked_objects:
             tkey = (camera_id, obj.track_id)
             box = tuple(float(v) for v in obj.box_xyxy)
+            planned_pid, _, _, obs_seq = plan_by_tid[obj.track_id]
             found_face = per_track_face.get(obj.track_id)
-            fbox = found_face[0] if found_face else None
-            det_score = found_face[1] if found_face else 0.0
             face_vec = found_face[2] if found_face else None
 
-            bound = self._track_to_person.get(tkey)
-            if bound is not None:
-                pid = bound[0]
-                rec = self.identity_store.get_record(pid)
-                # If this track was body-only and now reveals a clear face matching an existing person, rebind cleanly
-                if (
-                    face_vec is not None
-                    and det_score >= 0.54
-                    and rec is not None
-                    and not rec.face_vectors
-                ):
-                    face_pid, face_sim, _ = self.identity_store.match_best(
-                        face_vec=face_vec,
-                        app_vec=None,
-                        excluded_person_ids=used_pids_in_cam - {pid},
-                        face_threshold=self.config.face_match_threshold,
-                        now_epoch=now,
-                        camera_id=camera_id,
-                    )
-                    if face_pid is not None and face_pid != pid:
-                        used_pids_in_cam.discard(pid)
-                        pid = face_pid
-                        self._track_to_person[tkey] = (pid, face_sim)
-                        used_pids_in_cam.add(pid)
-                        rec = self.identity_store.get_record(pid)
-
-                disp = rec.display_name if rec is not None else (self.get_permanent_display_name(pid) or f"Person {pid}")
-                resolved_labels[obj.track_id] = disp
-
-                need_app = (now - self._last_app_refresh.get(tkey, 0.0)) >= 3.0 or (
-                    rec is not None and not rec.appearance_vectors
+            if planned_pid is not None:
+                rec = self.identity_store.get_record(planned_pid)
+                last_refresh = self._last_app_refresh.get(tkey, 0.0)
+                want_app = (
+                    (rec is not None and len(rec.appearance_vectors) < 2 and (now - last_refresh) >= 6.0)
+                    or (now - last_refresh) >= 18.0
                 )
+                need_app = want_app and bound_app_budget > 0
                 crop = self._extract_person_crop(frame_bgr, box) if (face_vec is not None or need_app) else None
                 app_vec = self.extract_appearance_embedding(crop) if (need_app and crop is not None) else None
                 if app_vec is not None:
                     self._last_app_refresh[tkey] = now
-                if face_vec is not None or app_vec is not None:
-                    self.identity_store.record_observation(
-                        person_id=pid,
-                        face_vec=face_vec,
-                        face_score=det_score,
-                        allow_face_save=(det_score >= 0.54),
-                        app_vec=app_vec,
-                        crop_bgr=crop,
-                        camera_id=camera_id,
-                        now_epoch=now,
-                    )
-                    updated_rec = self.identity_store.get_record(pid)
-                    if updated_rec is not None:
-                        self._sync_profile_from_record(updated_rec)
-
-                if fbox is not None:
-                    face_boxes.append((fbox, disp))
-                continue
-
-            crop = obj.sharpest_crop_bgr if obj.sharpest_crop_bgr is not None else self._extract_person_crop(frame_bgr, box)
-            live_crop = self._extract_person_crop(frame_bgr, box)
-            pending_prev = self._pending_obs.get(tkey)
-            next_obs_num = (int(pending_prev["obs_count"]) + 1) if pending_prev is not None else 1
-            run_app = (
-                self._reid_ort is None
-                or face_vec is not None
-                or next_obs_num == 1
-                or (next_obs_num % 4 == 0)
-                or next_obs_num >= 25
-            )
-            app_vec = (
-                self.extract_appearance_embedding(live_crop if live_crop is not None else crop)
-                if run_app
-                else (pending_prev.get("app_vec") if pending_prev is not None else None)
-            )
-
-            matched_pid, sim, method = self.identity_store.match_best(
-                face_vec=face_vec,
-                app_vec=app_vec,
-                excluded_person_ids=used_pids_in_cam,
-                active_other_cam_pids=active_other_cam_pids,
-                face_threshold=self.config.face_match_threshold,
-                appearance_threshold=app_thresh,
-                handoff_appearance_threshold=handoff_thresh,
-                now_epoch=now,
-                camera_id=camera_id,
-            )
-            if matched_pid is not None:
-                self._track_to_person[tkey] = (matched_pid, sim)
-                used_pids_in_cam.add(matched_pid)
-                self._pending_obs.pop(tkey, None)
-                self.identity_store.record_observation(
-                    person_id=matched_pid,
-                    face_vec=face_vec,
-                    face_score=det_score,
-                    allow_face_save=(method == "live_face" and det_score >= 0.54),
-                    app_vec=app_vec,
-                    crop_bgr=live_crop if live_crop is not None else crop,
-                    camera_id=camera_id,
-                    now_epoch=now,
+                    bound_app_budget -= 1
+                per_track_app[obj.track_id] = (app_vec, crop, crop)
+            else:
+                crop = obj.sharpest_crop_bgr if obj.sharpest_crop_bgr is not None else self._extract_person_crop(frame_bgr, box)
+                live_crop = self._extract_person_crop(frame_bgr, box)
+                pending_prev = self._pending_obs.get(tkey)
+                has_cached_app = pending_prev is not None and pending_prev.get("app_vec") is not None
+                run_app = (
+                    self._reid_ort is None
+                    or obs_seq in (1, 12, 25)
+                    or not has_cached_app
                 )
-                rec = self.identity_store.get_record(matched_pid)
-                if rec is not None:
-                    self._sync_profile_from_record(rec)
-                disp = rec.display_name if rec is not None else matched_pid
-                resolved_labels[obj.track_id] = disp
-                if fbox is not None:
-                    face_boxes.append((fbox, disp))
-                continue
+                app_vec = (
+                    self.extract_appearance_embedding(live_crop if live_crop is not None else crop)
+                    if run_app
+                    else pending_prev.get("app_vec")
+                )
+                per_track_app[obj.track_id] = (app_vec, live_crop, crop)
 
-            # Buffer observations briefly before assigning a new permanent Person A/B/C label
-            pending = self._pending_obs.get(tkey)
-            if pending is None:
-                pending = {
-                    "obs_count": 0,
-                    "face_hits": 0,
-                    "best_face_vec": None,
-                    "best_face_score": 0.0,
-                    "best_crop": None,
-                    "app_vec": None,
-                    "last_epoch": now,
-                }
-                self._pending_obs[tkey] = pending
+        # 4. Atomic match, conflict prevention, and enrollment under _live_state_lock
+        resolved_labels: Dict[int, str] = {}
+        face_boxes: List[Tuple[Tuple[float, ...], str]] = []
+        with self._live_state_lock:
+            active_other_cam_pids = self._active_other_cam_set(camera_id, now)
 
-            pending["obs_count"] += 1
-            pending["last_epoch"] = now
-            if app_vec is not None:
-                pending["app_vec"] = app_vec
-            if live_crop is not None:
-                pending["best_crop"] = live_crop
-            elif pending["best_crop"] is None and crop is not None:
-                pending["best_crop"] = crop
-            if face_vec is not None and det_score >= 0.54:
-                pending["face_hits"] += 1
-                if det_score > float(pending["best_face_score"]):
-                    pending["best_face_score"] = det_score
-                    pending["best_face_vec"] = face_vec
+            for obj in tracked_objects:
+                tkey = (camera_id, obj.track_id)
+                found_face = per_track_face.get(obj.track_id)
+                fbox = found_face[0] if found_face else None
+                det_score = found_face[1] if found_face else 0.0
+                face_vec = found_face[2] if found_face else None
+                app_vec, live_crop, crop = per_track_app[obj.track_id]
+                match_face_vec = face_vec if (face_vec is not None and det_score >= 0.56) else None
 
-            should_enroll = (pending["face_hits"] >= 2 and float(pending["best_face_score"]) >= 0.54) or (
-                pending["obs_count"] >= 25 and float(obj.confidence) >= 0.55
-            )
-            if should_enroll:
-                recheck_pid, recheck_sim, _ = self.identity_store.match_best(
-                    face_vec=pending["best_face_vec"],
-                    app_vec=pending["app_vec"],
+                bound = self._track_to_person.get(tkey)
+                if bound is not None:
+                    pid = bound[0]
+                    # Re-check if another camera took ownership while features were extracted
+                    if pid in active_other_cam_pids:
+                        owner = self._active_owner_by_pid.get(pid)
+                        if owner is not None and owner[0] != camera_id and owner[2] <= self._pid_lock_time.get(tkey, now):
+                            self._evict_track_binding(tkey)
+                            used_pids_in_cam.discard(pid)
+                            bound = None
+
+                if bound is not None:
+                    pid = bound[0]
+                    rec = self.identity_store.get_record(pid)
+                    # Self-heal if tracker swapped ID onto a clearly different face
+                    if (
+                        rec is not None
+                        and rec.face_vectors
+                        and face_vec is not None
+                        and det_score >= 0.62
+                    ):
+                        fsim_check = _max_same_shape_cosine(face_vec, rec.face_vectors)
+                        if fsim_check is not None and fsim_check < 0.28:
+                            mm = self._track_face_mismatch.get(tkey, 0) + 1
+                            self._track_face_mismatch[tkey] = mm
+                            if mm >= 2:
+                                self._evict_track_binding(tkey)
+                                used_pids_in_cam.discard(pid)
+                                continue
+                            resolved_labels[obj.track_id] = rec.display_name
+                            if fbox is not None:
+                                face_boxes.append((fbox, rec.display_name))
+                            continue
+                        elif fsim_check is not None and fsim_check >= 0.34:
+                            self._track_face_mismatch[tkey] = 0
+
+                    # If this track was body-only and now reveals a clear face matching an existing person, rebind cleanly
+                    if (
+                        match_face_vec is not None
+                        and det_score >= 0.58
+                        and rec is not None
+                        and not rec.face_vectors
+                    ):
+                        face_pid, face_sim, _ = self.identity_store.match_best(
+                            face_vec=match_face_vec,
+                            app_vec=None,
+                            excluded_person_ids=used_pids_in_cam - {pid},
+                            active_other_cam_pids=active_other_cam_pids,
+                            face_threshold=live_face_thresh,
+                            handoff_window_seconds=handoff_window,
+                            now_epoch=now,
+                            camera_id=camera_id,
+                        )
+                        if face_pid is not None and face_pid != pid:
+                            used_pids_in_cam.discard(pid)
+                            pid = face_pid
+                            lock_now = self._pid_lock_time.get(tkey, now)
+                            self._track_to_person[tkey] = (pid, face_sim)
+                            self._active_owner_by_pid[pid] = (camera_id, obj.track_id, lock_now, now)
+                            used_pids_in_cam.add(pid)
+                            rec = self.identity_store.get_record(pid)
+
+                    disp = rec.display_name if rec is not None else (self.get_permanent_display_name(pid) or f"Person {pid}")
+                    resolved_labels[obj.track_id] = disp
+
+                    if face_vec is not None or app_vec is not None:
+                        self.identity_store.record_observation(
+                            person_id=pid,
+                            face_vec=face_vec,
+                            face_score=det_score,
+                            allow_face_save=(det_score >= 0.58),
+                            app_vec=app_vec,
+                            crop_bgr=crop,
+                            camera_id=camera_id,
+                            now_epoch=now,
+                        )
+                        updated_rec = self.identity_store.get_record(pid)
+                        if updated_rec is not None:
+                            self._sync_profile_from_record(updated_rec)
+
+                    if fbox is not None:
+                        face_boxes.append((fbox, disp))
+                    continue
+
+                matched_pid, sim, method = self.identity_store.match_best(
+                    face_vec=match_face_vec,
+                    app_vec=app_vec,
                     excluded_person_ids=used_pids_in_cam,
                     active_other_cam_pids=active_other_cam_pids,
-                    face_threshold=self.config.face_match_threshold,
+                    face_threshold=live_face_thresh,
                     appearance_threshold=app_thresh,
                     handoff_appearance_threshold=handoff_thresh,
+                    handoff_window_seconds=handoff_window,
                     now_epoch=now,
                     camera_id=camera_id,
                 )
-                if recheck_pid is not None:
-                    self._track_to_person[tkey] = (recheck_pid, recheck_sim)
-                    used_pids_in_cam.add(recheck_pid)
+                if matched_pid is not None:
+                    self._track_to_person[tkey] = (matched_pid, sim)
+                    self._pid_lock_time[tkey] = now
+                    self._bound_frame_count[tkey] = 1
+                    self._last_app_refresh[tkey] = now
+                    self._active_owner_by_pid[matched_pid] = (camera_id, obj.track_id, now, now)
+                    used_pids_in_cam.add(matched_pid)
                     self._pending_obs.pop(tkey, None)
-                    rec = self.identity_store.get_record(recheck_pid)
-                else:
-                    rec = self.identity_store.enroll_new(
-                        face_vec=pending["best_face_vec"],
-                        app_vec=pending["app_vec"],
-                        crop_bgr=pending["best_crop"],
-                        face_score=float(pending["best_face_score"]),
+                    existing_rec = self.identity_store.get_record(matched_pid)
+                    allow_f_save = (
+                        det_score >= 0.58
+                        and (
+                            method in ("live_face", "hybrid_face_app")
+                            or (existing_rec is not None and not existing_rec.face_vectors)
+                        )
+                    )
+                    self.identity_store.record_observation(
+                        person_id=matched_pid,
+                        face_vec=face_vec,
+                        face_score=det_score,
+                        allow_face_save=allow_f_save,
+                        app_vec=app_vec,
+                        crop_bgr=live_crop if live_crop is not None else crop,
                         camera_id=camera_id,
                         now_epoch=now,
                     )
-                    self._track_to_person[tkey] = (rec.person_id, 1.0)
-                    used_pids_in_cam.add(rec.person_id)
-                    self._pending_obs.pop(tkey, None)
-                if rec is not None:
-                    self._sync_profile_from_record(rec)
-                    resolved_labels[obj.track_id] = rec.display_name
+                    rec = self.identity_store.get_record(matched_pid)
+                    if rec is not None:
+                        self._sync_profile_from_record(rec)
+                    disp = rec.display_name if rec is not None else matched_pid
+                    resolved_labels[obj.track_id] = disp
                     if fbox is not None:
-                        face_boxes.append((fbox, rec.display_name))
-            elif fbox is not None:
-                face_boxes.append((fbox, f"Learning {det_score:.0%}"))
+                        face_boxes.append((fbox, disp))
+                    continue
 
-        self._active_pids_by_cam[camera_id] = (set(used_pids_in_cam), now)
+                # Buffer observations briefly before assigning a new permanent Person A/B/C label
+                pending = self._pending_obs.get(tkey)
+                if pending is None:
+                    pending = {
+                        "obs_count": 0,
+                        "face_hits": 0,
+                        "best_face_vec": None,
+                        "best_face_score": 0.0,
+                        "best_crop": None,
+                        "app_vec": None,
+                        "last_epoch": now,
+                    }
+                    self._pending_obs[tkey] = pending
 
-        if len(self._pending_obs) > 256:
-            stale = [k for k, v in self._pending_obs.items() if (now - float(v.get("last_epoch", 0.0))) > 30.0]
-            for k in stale:
-                self._pending_obs.pop(k, None)
+                pending["obs_count"] += 1
+                pending["last_epoch"] = now
+                if app_vec is not None:
+                    pending["app_vec"] = app_vec
+                if live_crop is not None:
+                    pending["best_crop"] = live_crop
+                elif pending["best_crop"] is None and crop is not None:
+                    pending["best_crop"] = crop
+                if face_vec is not None and det_score >= 0.58:
+                    pending["face_hits"] += 1
+                    if det_score > float(pending["best_face_score"]):
+                        pending["best_face_score"] = det_score
+                        pending["best_face_vec"] = face_vec
+
+                should_enroll = (pending["face_hits"] >= 2 and float(pending["best_face_score"]) >= 0.58) or (
+                    pending["obs_count"] >= 25 and float(obj.confidence) >= 0.55
+                )
+                if should_enroll:
+                    recheck_pid, recheck_sim, _ = self.identity_store.match_best(
+                        face_vec=pending["best_face_vec"],
+                        app_vec=pending["app_vec"],
+                        excluded_person_ids=used_pids_in_cam,
+                        active_other_cam_pids=active_other_cam_pids,
+                        face_threshold=live_face_thresh,
+                        appearance_threshold=app_thresh,
+                        handoff_appearance_threshold=handoff_thresh,
+                        handoff_window_seconds=handoff_window,
+                        now_epoch=now,
+                        camera_id=camera_id,
+                    )
+                    if recheck_pid is not None:
+                        self._track_to_person[tkey] = (recheck_pid, recheck_sim)
+                        self._pid_lock_time[tkey] = now
+                        self._bound_frame_count[tkey] = 1
+                        self._last_app_refresh[tkey] = now
+                        self._active_owner_by_pid[recheck_pid] = (camera_id, obj.track_id, now, now)
+                        used_pids_in_cam.add(recheck_pid)
+                        self._pending_obs.pop(tkey, None)
+                        rec = self.identity_store.get_record(recheck_pid)
+                    else:
+                        rec = self.identity_store.enroll_new(
+                            face_vec=pending["best_face_vec"],
+                            app_vec=pending["app_vec"],
+                            crop_bgr=pending["best_crop"],
+                            face_score=float(pending["best_face_score"]),
+                            camera_id=camera_id,
+                            now_epoch=now,
+                        )
+                        self._track_to_person[tkey] = (rec.person_id, 1.0)
+                        self._pid_lock_time[tkey] = now
+                        self._bound_frame_count[tkey] = 1
+                        self._last_app_refresh[tkey] = now
+                        self._active_owner_by_pid[rec.person_id] = (camera_id, obj.track_id, now, now)
+                        used_pids_in_cam.add(rec.person_id)
+                        self._pending_obs.pop(tkey, None)
+                    if rec is not None:
+                        self._sync_profile_from_record(rec)
+                        resolved_labels[obj.track_id] = rec.display_name
+                        if fbox is not None:
+                            face_boxes.append((fbox, rec.display_name))
+                elif fbox is not None:
+                    face_boxes.append((fbox, f"Learning {det_score:.0%}"))
+
+            for opid, oinfo in list(self._active_owner_by_pid.items()):
+                if oinfo[0] == camera_id and opid not in used_pids_in_cam:
+                    self._active_owner_by_pid.pop(opid, None)
+            self._active_pids_by_cam[camera_id] = (set(used_pids_in_cam), now)
+
+            if len(self._pending_obs) > 256:
+                stale = [k for k, v in self._pending_obs.items() if (now - float(v.get("last_epoch", 0.0))) > 30.0]
+                for k in stale:
+                    self._pending_obs.pop(k, None)
+            if len(self._track_face_cache) > 512:
+                active_keys = {(camera_id, obj.track_id) for obj in tracked_objects}
+                for k in list(self._track_face_cache.keys()):
+                    if k[0] == camera_id and k not in active_keys:
+                        self._track_face_cache.pop(k, None)
 
         return face_boxes, resolved_labels
 

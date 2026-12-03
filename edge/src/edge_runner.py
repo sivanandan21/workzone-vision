@@ -198,8 +198,8 @@ class EdgePipelineProcessor:
             try:
                 cam_cfg = self.config.cameras.get(cam_id)
                 fps = int(round(cam_cfg.target_fps)) if cam_cfg is not None else 15
-                bitrate = 4200 if self._active_stream_count > 1 else 6500
-                existing = Fmp4H264Encoder(width=dst_w, height=dst_h, fps=fps, bitrate_kbps=bitrate, gop_frames=24)
+                bitrate = 2200 if self._active_stream_count > 1 else 3500
+                existing = Fmp4H264Encoder(width=dst_w, height=dst_h, fps=fps, bitrate_kbps=bitrate, gop_frames=20)
                 self._fmp4_encoders[cam_id] = existing
             except ImportError:
                 return None
@@ -214,7 +214,7 @@ class EdgePipelineProcessor:
         frame_h: int,
         face_boxes_labels: Optional[List[Tuple[Tuple[float, ...], str]]] = None,
     ) -> None:
-        """Encode crystal-clear annotated video to H.264 fMP4 WebSocket (or crisp JPEG HTTP fallback)."""
+        """Encode crisp low-latency QHD+ (1920x1440) H.264 fMP4 WebSocket stream (or JPEG HTTP fallback)."""
         if self._preview_pusher is None:
             return
         now = time.time()
@@ -226,17 +226,12 @@ class EdgePipelineProcessor:
 
             ws_active = self._preview_pusher.ws_streaming_active(cam_id)
             snap_w, snap_h = compute_display_resolution(frame_w, frame_h, target_height=None)
-            native_base = (
-                cv2.resize(frame_bgr, (snap_w, snap_h), interpolation=cv2.INTER_LANCZOS4)
-                if (snap_w != frame_w or snap_h != frame_h)
-                else frame_bgr
-            )
-            clarity_base = enhance_cctv_clarity_bgr(native_base)
+            clarity_native = enhance_cctv_clarity_bgr(frame_bgr)
             live_ts_label = datetime.fromtimestamp(now).strftime("%d %b %Y  %I:%M:%S %p")
-            target_height = 2640 if (ws_active and cam_id not in self._no_4k_fallback) else None
+            target_height = 1440 if (ws_active and cam_id not in self._no_4k_fallback) else None
             dst_w, dst_h = compute_display_resolution(frame_w, frame_h, target_height=target_height)
 
-            # Primary: H.264 Level 5.1 UHD+ (3520x2640) Spatial-AQ hardware fMP4 stream via WebSocket
+            # Primary: H.264 QHD+ (1920x1440) Spatial-AQ ultra-low-latency hardware fMP4 stream via WebSocket
             if ws_active:
                 encoder = self._get_or_create_fmp4_encoder(cam_id, dst_w, dst_h)
                 if encoder is not None:
@@ -247,9 +242,9 @@ class EdgePipelineProcessor:
                         encoder = self._get_or_create_fmp4_encoder(cam_id, dst_w, dst_h)
                     if encoder is not None:
                         target_bgr = (
-                            cv2.resize(clarity_base, (dst_w, dst_h), interpolation=cv2.INTER_LANCZOS4)
-                            if (dst_w != snap_w or dst_h != snap_h)
-                            else clarity_base
+                            cv2.resize(clarity_native, (dst_w, dst_h), interpolation=cv2.INTER_CUBIC)
+                            if (dst_w != frame_w or dst_h != frame_h)
+                            else clarity_native
                         )
                         scaled_boxes = scale_boxes_for_display(boxes_labels, frame_w, frame_h, dst_w, dst_h)
                         scaled_faces = scale_boxes_for_display(face_boxes_labels or [], frame_w, frame_h, dst_w, dst_h)
@@ -266,33 +261,33 @@ class EdgePipelineProcessor:
                             self._preview_pusher.submit_fmp4(cam_id, init_seg, frags)
                         if (now - self._last_snapshot_push.get(cam_id, 0.0)) >= 1.5:
                             self._last_snapshot_push[cam_id] = now
-                            scaled_snap_boxes = scale_boxes_for_display(boxes_labels, frame_w, frame_h, snap_w, snap_h)
-                            scaled_snap_faces = scale_boxes_for_display(face_boxes_labels or [], frame_w, frame_h, snap_w, snap_h)
-                            snap_img = annotate_monitor_frame(
-                                clarity_base,
-                                boxes_with_labels=scaled_snap_boxes,
-                                tripwire_segment=None,
-                                tripwire_label="",
-                                timestamp_label=live_ts_label,
-                                face_boxes_with_labels=scaled_snap_faces,
+                            snap_img = (
+                                cv2.resize(annotated, (snap_w, snap_h), interpolation=cv2.INTER_AREA)
+                                if (dst_w != snap_w or dst_h != snap_h)
+                                else annotated
                             )
-                            ok, snap_buf = cv2.imencode(".jpg", snap_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                            ok, snap_buf = cv2.imencode(".jpg", snap_img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
                             if ok:
                                 self._preview_pusher.submit(cam_id, snap_buf.tobytes())
                         return
 
             # Fallback: crisp 1440x1080 4:3 HTTP JPEG upload when PyAV/WebSocket endpoint is unavailable
+            fb_base = (
+                cv2.resize(clarity_native, (snap_w, snap_h), interpolation=cv2.INTER_CUBIC)
+                if (snap_w != frame_w or snap_h != frame_h)
+                else clarity_native
+            )
             scaled_fb_boxes = scale_boxes_for_display(boxes_labels, frame_w, frame_h, snap_w, snap_h)
             scaled_fb_faces = scale_boxes_for_display(face_boxes_labels or [], frame_w, frame_h, snap_w, snap_h)
             annotated_fb = annotate_monitor_frame(
-                clarity_base,
+                fb_base,
                 boxes_with_labels=scaled_fb_boxes,
                 tripwire_segment=None,
                 tripwire_label="",
                 timestamp_label=live_ts_label,
                 face_boxes_with_labels=scaled_fb_faces,
             )
-            ok, buf = cv2.imencode(".jpg", annotated_fb, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            ok, buf = cv2.imencode(".jpg", annotated_fb, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
             if ok:
                 self._preview_pusher.submit(cam_id, buf.tobytes())
         except Exception as exc:
@@ -398,21 +393,60 @@ class EdgePipelineProcessor:
             seq_seen = -1
             last_push = 0.0
             interval = min_interval.get(cid, 0.05)
-            while not stop_evt.is_set():
-                now = time.time()
-                if (now - last_push) < interval:
-                    time.sleep(0.004)
-                    continue
-                pkt = stream.read_latest(seq_seen)
-                if pkt is not None:
-                    seq_seen = pkt.frame_seq
-                    last_push = now
-                    try:
-                        self.process_frame(pkt)
-                    except Exception:
-                        logger.exception("[%s] Live inference error (continuing)", cid)
-                else:
-                    time.sleep(0.004)
+            slot_lock = threading.Lock()
+            slot_evt = threading.Event()
+            pending_encode: List[
+                Optional[Tuple[np.ndarray, List[Tuple[Tuple[float, ...], str]], int, int, List[Tuple[Tuple[float, ...], str]]]]
+            ] = [None]
+
+            def _encode_worker() -> None:
+                while not stop_evt.is_set():
+                    slot_evt.wait(timeout=0.2)
+                    slot_evt.clear()
+                    with slot_lock:
+                        item = pending_encode[0]
+                        pending_encode[0] = None
+                    if item is None:
+                        continue
+                    f_bgr, b_lbls, fw, fh, fb_lbls = item
+                    self._push_preview_frame(
+                        cid,
+                        f_bgr,
+                        b_lbls,
+                        fw,
+                        fh,
+                        face_boxes_labels=fb_lbls,
+                    )
+
+            enc_thread = threading.Thread(
+                target=_encode_worker,
+                name=f"workzone-enc-{cid}",
+                daemon=True,
+            )
+            enc_thread.start()
+            try:
+                while not stop_evt.is_set():
+                    now = time.time()
+                    if (now - last_push) < interval:
+                        time.sleep(0.004)
+                        continue
+                    pkt = stream.read_latest(seq_seen)
+                    if pkt is not None:
+                        seq_seen = pkt.frame_seq
+                        last_push = now
+                        try:
+                            _, boxes_labels, face_boxes_labels = self._run_inference_step(pkt)
+                            fh, fw = pkt.frame_bgr.shape[:2]
+                            with slot_lock:
+                                pending_encode[0] = (pkt.frame_bgr, boxes_labels, fw, fh, face_boxes_labels)
+                            slot_evt.set()
+                        except Exception:
+                            logger.exception("[%s] Live inference error (continuing)", cid)
+                    else:
+                        time.sleep(0.004)
+            finally:
+                slot_evt.set()
+                enc_thread.join(timeout=2.0)
 
         workers = [
             threading.Thread(
