@@ -163,3 +163,42 @@ def test_live_auto_enroll_person_a_b_persists_across_restart(tmp_path) -> None:
     assert len(m2.identity_store.list_records()) == 2
     assert (crops_dir / "person_a").is_dir() and (crops_dir / "person_b").is_dir()
     m2.close()
+
+
+def test_cross_camera_person_a_handoff_does_not_create_person_b(tmp_path) -> None:
+    db_path = tmp_path / "handoff.db"
+    cfg = ReIDConfig(
+        strict_target_mode=False,
+        allow_unknown_fallback=True,
+        auto_enroll_from_live=True,
+        live_registry_db_path=str(db_path),
+        live_crops_dir=str(tmp_path / "crops"),
+    )
+    m = CrossingReIDMatcher(cfg)
+    # Disable real local ONNX face/reid files if present so test deterministically checks handoff logic
+    m._face_detector = None
+    m._face_recognizer = None
+    m._reid_ort = None
+
+    shirt_crop = _solid_person_crop((210, 40, 40), (30, 30, 210))
+    frame1 = np.full((300, 400, 3), 50, dtype=np.uint8)
+    frame1[40:260, 40:140] = cv2.resize(shirt_crop, (100, 220))
+
+    # Person A stays in cam_1 for 26 frames until enrolled as Person A
+    t1 = TrackedObject("cam_1", 10, np.array([40, 40, 140, 260], np.float32), (90.0, 260.0), 0.90, "person")
+    for idx in range(26):
+        _, l1 = m.recognize_and_train_live_frame("cam_1", frame1, [t1], timestamp_epoch=100.0 + idx * 0.1)
+    assert l1[10] == "Person A"
+
+    # Person A exits cam_1 cleanly (next cam_1 frame has 0 people)
+    m.recognize_and_train_live_frame("cam_1", frame1, [], timestamp_epoch=103.0)
+
+    # 2 seconds later, Person A enters cam_2 with a brand-new track ID and slightly shifted view
+    frame2 = np.full((300, 400, 3), 50, dtype=np.uint8)
+    frame2[60:280, 200:300] = cv2.resize(shirt_crop, (100, 220))
+    t2 = TrackedObject("cam_2", 55, np.array([200, 60, 300, 280], np.float32), (250.0, 280.0), 0.88, "person")
+    _, l2 = m.recognize_and_train_live_frame("cam_2", frame2, [t2], timestamp_epoch=105.0)
+
+    assert l2[55] == "Person A"
+    assert len(m.identity_store.list_records()) == 1
+    m.close()

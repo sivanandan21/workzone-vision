@@ -232,6 +232,7 @@ def run_simulation(
         detector = VexdetOnnxDetector(cfg.vexdet)
     else:
         detector = SyntheticAvatarDetector()
+        cfg.reid.appearance_reid_onnx = ""
 
     store = MockLocalStateStore(
         db_path=cfg.cloud.local_state_db_path,

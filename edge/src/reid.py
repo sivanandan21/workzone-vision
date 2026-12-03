@@ -55,8 +55,10 @@ class CrossingReIDMatcher:
         self._live_face_gallery: List[Tuple[str, np.ndarray]] = []
         self._pending_obs: Dict[Tuple[str, int], Dict[str, Any]] = {}
         self._last_app_refresh: Dict[Tuple[str, int], float] = {}
+        self._active_pids_by_cam: Dict[str, Tuple[Set[str], float]] = {}
         self._next_anon_num = 1
         self._face_lock = threading.Lock()
+        self._reid_lock = threading.Lock()
         self.identity_store: Optional[PersistentIdentityStore] = None
 
         self._load_optional_models()
@@ -101,7 +103,21 @@ class CrossingReIDMatcher:
         reid_path = Path(self.config.appearance_reid_onnx)
         if reid_path.is_file():
             import onnxruntime as ort
-            self._reid_ort = ort.InferenceSession(str(reid_path), providers=["CPUExecutionProvider"])
+            avail = ort.get_available_providers()
+            provs: List[str] = []
+            if "CUDAExecutionProvider" in avail:
+                provs.append("CUDAExecutionProvider")
+            if "DmlExecutionProvider" in avail:
+                provs.append("DmlExecutionProvider")
+            provs.append("CPUExecutionProvider")
+            opts = ort.SessionOptions()
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            if "DmlExecutionProvider" in provs:
+                opts.enable_mem_pattern = False
+                opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            elif provs == ["CPUExecutionProvider"]:
+                opts.intra_op_num_threads = 4
+            self._reid_ort = ort.InferenceSession(str(reid_path), sess_options=opts, providers=provs)
 
     def _load_enrolled_profiles(self) -> None:
         for pid, prof_cfg in self.config.enrolled_students.items():
@@ -213,11 +229,11 @@ class CrossingReIDMatcher:
         x1, y1, x2, y2 = [float(v) for v in box]
         bw = max(1.0, x2 - x1)
         bh = max(1.0, y2 - y1)
-        pad_x = max(8, int(round(bw * 0.12)))
+        pad_x = max(2, int(round(bw * 0.02)))
         ux1 = max(0, int(round(x1)) - pad_x)
-        uy1 = max(0, int(round(y1)) - 10)
+        uy1 = max(0, int(round(y1)) - 4)
         ux2 = min(img_w, int(round(x2)) + pad_x)
-        uy2 = min(img_h, int(round(y1 + bh * 0.62)) + 8)
+        uy2 = min(img_h, int(round(y1 + bh * 0.58)) + 4)
         crop = frame_bgr[uy1:uy2, ux1:ux2]
         if crop.size == 0 or crop.shape[0] < 24 or crop.shape[1] < 24:
             return None
@@ -246,6 +262,8 @@ class CrossingReIDMatcher:
             fy = uy1 + float(best_face[1]) / scale_y
             fw = float(best_face[2]) / scale_x
             fh = float(best_face[3]) / scale_y
+            if fw < 10.0 or fh < 10.0:
+                return None
             face_vec: Optional[np.ndarray] = None
             if self._face_recognizer is not None:
                 aligned = self._face_recognizer.alignCrop(work, best_face)
@@ -322,8 +340,15 @@ class CrossingReIDMatcher:
 
         now = time.time() if timestamp_epoch is None else float(timestamp_epoch)
         used_pids_in_cam: Set[str] = set()
+        active_other_cam_pids: Set[str] = set()
+        for other_cam, (pids_set, ts_val) in list(self._active_pids_by_cam.items()):
+            if other_cam != camera_id and (now - ts_val) <= 2.0:
+                active_other_cam_pids.update(pids_set)
+
         resolved_labels: Dict[int, str] = {}
         face_boxes: List[Tuple[Tuple[float, ...], str]] = []
+        app_thresh = 0.66 if self._reid_ort is not None else max(0.74, self.config.appearance_match_threshold + 0.08)
+        handoff_thresh = 0.45 if self._reid_ort is not None else 0.70
 
         # Reserve permanent identities already locked to visible tracks in this frame first
         for obj in tracked_objects:
@@ -349,6 +374,28 @@ class CrossingReIDMatcher:
             if bound is not None:
                 pid = bound[0]
                 rec = self.identity_store.get_record(pid)
+                # If this track was body-only and now reveals a clear face matching an existing person, rebind cleanly
+                if (
+                    face_vec is not None
+                    and det_score >= 0.54
+                    and rec is not None
+                    and not rec.face_vectors
+                ):
+                    face_pid, face_sim, _ = self.identity_store.match_best(
+                        face_vec=face_vec,
+                        app_vec=None,
+                        excluded_person_ids=used_pids_in_cam - {pid},
+                        face_threshold=self.config.face_match_threshold,
+                        now_epoch=now,
+                        camera_id=camera_id,
+                    )
+                    if face_pid is not None and face_pid != pid:
+                        used_pids_in_cam.discard(pid)
+                        pid = face_pid
+                        self._track_to_person[tkey] = (pid, face_sim)
+                        used_pids_in_cam.add(pid)
+                        rec = self.identity_store.get_record(pid)
+
                 disp = rec.display_name if rec is not None else (self.get_permanent_display_name(pid) or f"Person {pid}")
                 resolved_labels[obj.track_id] = disp
 
@@ -364,6 +411,7 @@ class CrossingReIDMatcher:
                         person_id=pid,
                         face_vec=face_vec,
                         face_score=det_score,
+                        allow_face_save=(det_score >= 0.54),
                         app_vec=app_vec,
                         crop_bgr=crop,
                         camera_id=camera_id,
@@ -380,14 +428,15 @@ class CrossingReIDMatcher:
             crop = obj.sharpest_crop_bgr if obj.sharpest_crop_bgr is not None else self._extract_person_crop(frame_bgr, box)
             live_crop = self._extract_person_crop(frame_bgr, box)
             app_vec = self.extract_appearance_embedding(live_crop if live_crop is not None else crop)
-            app_thresh = max(0.72, self.config.appearance_match_threshold + 0.06)
 
-            matched_pid, sim, _ = self.identity_store.match_best(
+            matched_pid, sim, method = self.identity_store.match_best(
                 face_vec=face_vec,
                 app_vec=app_vec,
                 excluded_person_ids=used_pids_in_cam,
+                active_other_cam_pids=active_other_cam_pids,
                 face_threshold=self.config.face_match_threshold,
                 appearance_threshold=app_thresh,
+                handoff_appearance_threshold=handoff_thresh,
                 now_epoch=now,
                 camera_id=camera_id,
             )
@@ -399,6 +448,7 @@ class CrossingReIDMatcher:
                     person_id=matched_pid,
                     face_vec=face_vec,
                     face_score=det_score,
+                    allow_face_save=(method == "live_face" and det_score >= 0.54),
                     app_vec=app_vec,
                     crop_bgr=live_crop if live_crop is not None else crop,
                     camera_id=camera_id,
@@ -435,22 +485,24 @@ class CrossingReIDMatcher:
                 pending["best_crop"] = live_crop
             elif pending["best_crop"] is None and crop is not None:
                 pending["best_crop"] = crop
-            if face_vec is not None and det_score >= 0.45:
+            if face_vec is not None and det_score >= 0.54:
                 pending["face_hits"] += 1
                 if det_score > float(pending["best_face_score"]):
                     pending["best_face_score"] = det_score
                     pending["best_face_vec"] = face_vec
 
-            should_enroll = (pending["face_hits"] >= 2 and float(pending["best_face_score"]) >= 0.45) or (
-                pending["obs_count"] >= 18 and float(obj.confidence) >= 0.55
+            should_enroll = (pending["face_hits"] >= 2 and float(pending["best_face_score"]) >= 0.54) or (
+                pending["obs_count"] >= 25 and float(obj.confidence) >= 0.55
             )
             if should_enroll:
                 recheck_pid, recheck_sim, _ = self.identity_store.match_best(
                     face_vec=pending["best_face_vec"],
                     app_vec=pending["app_vec"],
                     excluded_person_ids=used_pids_in_cam,
+                    active_other_cam_pids=active_other_cam_pids,
                     face_threshold=self.config.face_match_threshold,
                     appearance_threshold=app_thresh,
+                    handoff_appearance_threshold=handoff_thresh,
                     now_epoch=now,
                     camera_id=camera_id,
                 )
@@ -479,6 +531,8 @@ class CrossingReIDMatcher:
             elif fbox is not None:
                 face_boxes.append((fbox, f"Learning {det_score:.0%}"))
 
+        self._active_pids_by_cam[camera_id] = (set(used_pids_in_cam), now)
+
         if len(self._pending_obs) > 256:
             stale = [k for k, v in self._pending_obs.items() if (now - float(v.get("last_epoch", 0.0))) > 30.0]
             for k in stale:
@@ -496,7 +550,8 @@ class CrossingReIDMatcher:
             arr = (resized.astype(np.float32) / 255.0 - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
             nchw = np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32)
             inp_name = self._reid_ort.get_inputs()[0].name
-            vec = self._reid_ort.run(None, {inp_name: nchw})[0].flatten().astype(np.float32)
+            with self._reid_lock:
+                vec = self._reid_ort.run(None, {inp_name: nchw})[0].flatten().astype(np.float32)
             return _l2_normalize(vec)
 
         # Zero-dependency fallback: central crop ignoring edge background + 3 vertical bands
@@ -541,8 +596,9 @@ class CrossingReIDMatcher:
             if self.identity_store is not None:
                 self.identity_store.record_observation(
                     person_id=pid,
-                    face_vec=face_vec,
-                    face_score=float(tracked_object.confidence),
+                    face_vec=None,
+                    face_score=0.0,
+                    allow_face_save=False,
                     app_vec=app_vec,
                     crop_bgr=crop,
                     camera_id=camera_id,
@@ -562,19 +618,27 @@ class CrossingReIDMatcher:
 
         # Persistent Live Self-Trained Registry (Person A, Person B, ...) when enabled
         if self.identity_store is not None and not self.config.strict_target_mode:
+            active_other = set()
+            for other_cam, (pids_set, ts_val) in list(self._active_pids_by_cam.items()):
+                if other_cam != camera_id and (timestamp_epoch - ts_val) <= 2.0:
+                    active_other.update(pids_set)
             matched_pid, sim, method = self.identity_store.match_best(
                 face_vec=face_vec,
                 app_vec=app_vec,
+                active_other_cam_pids=active_other,
                 face_threshold=self.config.face_match_threshold,
-                appearance_threshold=max(0.72, self.config.appearance_match_threshold),
+                appearance_threshold=0.66 if self._reid_ort is not None else max(0.74, self.config.appearance_match_threshold + 0.08),
+                handoff_appearance_threshold=0.45 if self._reid_ort is not None else 0.70,
                 now_epoch=timestamp_epoch,
+                camera_id=camera_id,
             )
             if matched_pid is not None:
                 rec = self.identity_store.get_record(matched_pid)
                 self.identity_store.record_observation(
                     person_id=matched_pid,
-                    face_vec=face_vec,
-                    face_score=float(tracked_object.confidence),
+                    face_vec=None,
+                    face_score=0.0,
+                    allow_face_save=False,
                     app_vec=app_vec,
                     crop_bgr=crop,
                     camera_id=camera_id,
@@ -582,10 +646,10 @@ class CrossingReIDMatcher:
                 )
             else:
                 rec = self.identity_store.enroll_new(
-                    face_vec=face_vec,
+                    face_vec=None,
                     app_vec=app_vec,
                     crop_bgr=crop,
-                    face_score=float(tracked_object.confidence),
+                    face_score=0.0,
                     camera_id=camera_id,
                     now_epoch=timestamp_epoch,
                 )

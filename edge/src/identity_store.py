@@ -148,15 +148,19 @@ class PersistentIdentityStore:
         face_vec: Optional[np.ndarray],
         app_vec: Optional[np.ndarray],
         excluded_person_ids: Optional[Set[str]] = None,
+        active_other_cam_pids: Optional[Set[str]] = None,
         face_threshold: float = 0.42,
-        appearance_threshold: float = 0.74,
+        appearance_threshold: float = 0.68,
+        handoff_appearance_threshold: float = 0.46,
         recent_window_seconds: float = 21600.0,
+        handoff_window_seconds: float = 25.0,
         now_epoch: Optional[float] = None,
         camera_id: str = "",
     ) -> Tuple[Optional[str], float, str]:
-        """Match biometric face (permanent) then recent appearance with collision/contradiction guards."""
+        """Match biometric face (permanent), cross-camera departure handoff, then appearance."""
         now = time.time() if now_epoch is None else float(now_epoch)
         excluded = excluded_person_ids or set()
+        other_active = active_other_cam_pids or set()
 
         with self._lock:
             candidates = [r for r in self._records.values() if r.person_id not in excluded]
@@ -179,21 +183,17 @@ class PersistentIdentityStore:
                     if best_sim >= face_threshold and (len(face_scores) == 1 or margin >= 0.03):
                         return best_pid, best_sim, "live_face"
 
-            # 2. Recent-session appearance continuity (e.g. when person turns away or moves rooms)
+            # 2. Cross-camera departure handoff & recent-session appearance continuity
             if app_vec is not None:
+                handoff_scores: List[Tuple[str, float]] = []
                 app_scores: List[Tuple[str, float]] = []
                 for rec in candidates:
                     if not rec.appearance_vectors:
                         continue
                     if (now - rec.last_seen_epoch) > recent_window_seconds:
                         continue
-                    # Do not match appearance across rooms while that person is actively visible in another room
-                    if (
-                        camera_id
-                        and rec.last_camera_id
-                        and rec.last_camera_id != camera_id
-                        and (now - rec.last_seen_epoch) < 4.0
-                    ):
+                    # Do not match appearance across rooms while that person is still visible in the other room
+                    if rec.person_id in other_active:
                         continue
                     # Reject appearance match if a visible face clearly contradicts stored faces
                     if face_vec is not None and rec.face_vectors:
@@ -201,7 +201,24 @@ class PersistentIdentityStore:
                         if max_face_sim < max(0.28, face_threshold - 0.14):
                             continue
                     sim = max(float(np.dot(app_vec, ref)) for ref in rec.appearance_vectors)
+                    if (
+                        camera_id
+                        and rec.last_camera_id
+                        and rec.last_camera_id != camera_id
+                        and (now - rec.last_seen_epoch) <= handoff_window_seconds
+                    ):
+                        handoff_scores.append((rec.person_id, sim))
                     app_scores.append((rec.person_id, sim))
+
+                if handoff_scores:
+                    handoff_scores.sort(key=lambda x: x[1], reverse=True)
+                    best_pid, best_sim = handoff_scores[0]
+                    second_sim = handoff_scores[1][1] if len(handoff_scores) > 1 else 0.0
+                    if best_sim >= handoff_appearance_threshold and (
+                        len(handoff_scores) == 1 or (best_sim - second_sim) >= 0.05
+                    ):
+                        return best_pid, best_sim, "cross_camera_handoff"
+
                 if app_scores:
                     app_scores.sort(key=lambda x: x[1], reverse=True)
                     best_pid, best_sim = app_scores[0]
@@ -258,6 +275,8 @@ class PersistentIdentityStore:
         with self._lock:
             next_seq = (max(r.seq_index for r in self._records.values()) + 1) if self._records else 0
             person_id, display_name = index_to_person_label(next_seq)
+            face_list: List[np.ndarray] = []
+            app_list: List[np.ndarray] = []
             with self._conn:
                 self._conn.execute(
                     """
@@ -268,9 +287,7 @@ class PersistentIdentityStore:
                     """,
                     (next_seq, person_id, display_name, now, now, camera_id, 1),
                 )
-                face_list: List[np.ndarray] = []
-                app_list: List[np.ndarray] = []
-                if face_vec is not None:
+                if face_vec is not None and face_score >= 0.54:
                     f_arr = np.asarray(face_vec, dtype=np.float32).flatten()
                     self._insert_embedding(person_id, "face", f_arr, face_score, now)
                     face_list.append(f_arr)
@@ -301,6 +318,7 @@ class PersistentIdentityStore:
         person_id: str,
         face_vec: Optional[np.ndarray] = None,
         face_score: float = 0.0,
+        allow_face_save: bool = True,
         app_vec: Optional[np.ndarray] = None,
         crop_bgr: Optional[np.ndarray] = None,
         camera_id: str = "",
@@ -317,10 +335,15 @@ class PersistentIdentityStore:
                 rec.last_camera_id = camera_id
 
             added_face = False
-            if face_vec is not None and face_score >= 0.46 and len(rec.face_vectors) < self.MAX_FACE_EXEMPLARS:
+            if (
+                allow_face_save
+                and face_vec is not None
+                and face_score >= 0.54
+                and len(rec.face_vectors) < self.MAX_FACE_EXEMPLARS
+            ):
                 f_arr = np.asarray(face_vec, dtype=np.float32).flatten()
                 max_sim = max((float(np.dot(f_arr, ref)) for ref in rec.face_vectors), default=0.0)
-                if not rec.face_vectors or max_sim < 0.88:
+                if not rec.face_vectors or (0.45 <= max_sim < 0.88):
                     added_face = True
                     rec.face_vectors.append(f_arr)
                     rec.samples_count += 1
