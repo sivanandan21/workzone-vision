@@ -585,9 +585,9 @@ class CrossingReIDMatcher:
 
         # 4. Enrolled Multi-View Body (e.g. back/bent/seated view) or Session Clothing Continuity
         if app_enrolled_sim is not None:
-            strong_clf = app_enrolled_sim >= 0.635 and app_prob is not None and app_prob >= 0.42
+            strong_clf = app_enrolled_sim >= 0.605 and app_prob is not None and app_prob >= 0.14
             strong_cos = app_enrolled_sim >= max(0.68, self.config.appearance_match_threshold) and (
-                app_prob is None or app_prob >= 0.15
+                app_prob is None or app_prob >= 0.12
             )
             if (strong_clf or strong_cos) and (obs_count >= 2 or app_enrolled_sim >= 0.72):
                 return 0.4 + app_enrolled_sim, float(app_enrolled_sim), False, "enrolled_body"
