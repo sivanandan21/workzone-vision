@@ -524,6 +524,7 @@ class CrossingReIDMatcher:
         camera_id: str,
         now_epoch: float,
         obs_count: int,
+        face_hits: int = 1,
     ) -> Tuple[float, float, bool, str]:
         """Score an enrolled profile against a live track, returning (assign_score, conf, is_face, method)."""
         face_sim: Optional[float] = None
@@ -553,17 +554,21 @@ class CrossingReIDMatcher:
             default=0.0,
         )
 
-        # 1. Biometric Face Match (clothing-invariant across any outfit or camera angle)
+        # 1. Biometric Face Match (clothing-invariant, guarded against single-frame borderline YuNet hair blips)
         f_thresh = max(0.42, self.config.face_match_threshold)
-        if face_sim is not None and (
-            face_sim >= f_thresh or (face_sim >= 0.38 and face_prob is not None and face_prob >= 0.85)
-        ):
-            return 1.0 + face_sim, float(face_sim), True, "enrolled_face"
+        if face_sim is not None and face_score >= 0.58:
+            strong_face = face_score >= 0.64 and (
+                face_sim >= 0.48 or (face_sim >= 0.43 and face_prob is not None and face_prob >= 0.90)
+            )
+            body_corroborated = face_sim >= f_thresh and best_app >= 0.58
+            multi_frame_face = face_score >= 0.60 and face_sim >= f_thresh and face_hits >= 2
+            if strong_face or body_corroborated or multi_frame_face:
+                return 1.0 + face_sim, float(face_sim), True, "enrolled_face"
 
         # 2. Multi-modal Hybrid Face + Body Match (handles tilted/partially occluded doorway faces)
-        if face_sim is not None and face_sim >= 0.35 and best_app >= 0.62:
+        if face_sim is not None and face_score >= 0.58 and face_sim >= 0.36 and best_app >= 0.62:
             hyb = 0.55 * face_sim + 0.45 * best_app
-            if hyb >= 0.50:
+            if hyb >= 0.52:
                 return 0.9 + hyb, float(hyb), True, "enrolled_hybrid"
 
         # 3. Cross-camera departure handoff (within configured transition window)
@@ -648,6 +653,7 @@ class CrossingReIDMatcher:
                     self._pending_obs[tkey] = {
                         "obs_count": obs_num,
                         "app_vec": prev_obs.get("app_vec") if prev_obs is not None else None,
+                        "face_hits_by_pid": dict(prev_obs.get("face_hits_by_pid", {})) if prev_obs is not None else {},
                         "last_epoch": now,
                     }
                     plan_by_tid[obj.track_id] = (None, True, True, obs_num)
@@ -767,11 +773,21 @@ class CrossingReIDMatcher:
                     tkey = (camera_id, obj.track_id)
                     ff = per_track_face.get(obj.track_id)
                     det_score = ff[1] if ff else 0.0
-                    face_vec = ff[2] if (ff and det_score >= 0.54) else None
+                    face_vec = ff[2] if (ff and det_score >= 0.58) else None
                     app_v = per_track_app.get(obj.track_id)
-                    obs_count = int(self._pending_obs.get(tkey, {}).get("obs_count", 1))
+                    pend_entry = self._pending_obs.get(tkey, {})
+                    obs_count = int(pend_entry.get("obs_count", 1))
+                    hits_map = pend_entry.setdefault("face_hits_by_pid", {})
                     for c, pid in enumerate(cand_pids):
                         prof = self._profiles[pid]
+                        cur_hits = int(hits_map.get(pid, 0))
+                        if face_vec is not None and prof.face_embeddings:
+                            fsim_live = _max_same_shape_cosine(face_vec, prof.face_embeddings)
+                            if fsim_live is not None and fsim_live >= max(0.42, self.config.face_match_threshold):
+                                cur_hits += 1
+                            elif fsim_live is not None and fsim_live < 0.34:
+                                cur_hits = 0
+                            hits_map[pid] = cur_hits
                         assign_sc, conf, is_face, method = self._score_enrolled_live_candidate(
                             profile=prof,
                             face_vec=face_vec,
@@ -780,6 +796,7 @@ class CrossingReIDMatcher:
                             camera_id=camera_id,
                             now_epoch=now,
                             obs_count=obs_count,
+                            face_hits=max(1, cur_hits) if cur_hits > 0 else 0,
                         )
                         # Block simultaneous duplicates on other camera unless verified biometric face supersedes non-face owner
                         if pid in active_other_cam_pids:
