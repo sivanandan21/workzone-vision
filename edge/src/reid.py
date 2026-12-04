@@ -552,8 +552,12 @@ class CrossingReIDMatcher:
         )
 
         if face_vec is not None and face_sim is not None:
-            clear_frontal_contradiction = face_score >= 0.82 and face_sim < 0.28
-            moderate_contradiction = face_score >= 0.62 and face_sim < 0.32 and (app_enrolled_sim or 0.0) < 0.68
+            clear_frontal_contradiction = face_score >= 0.84 and face_sim < 0.26
+            body_not_confirmed = (
+                (app_prob is not None and app_prob < 0.12)
+                or (app_prob is None and (app_enrolled_sim or 0.0) < 0.68)
+            )
+            moderate_contradiction = face_score >= 0.62 and face_sim < 0.32 and body_not_confirmed
             if clear_frontal_contradiction or moderate_contradiction:
                 return 0.0, 0.0, False, "face_contradicted"
 
@@ -585,7 +589,7 @@ class CrossingReIDMatcher:
 
         # 4. Enrolled Multi-View Body (e.g. back/bent/seated view) or Session Clothing Continuity
         if app_enrolled_sim is not None:
-            strong_clf = app_enrolled_sim >= 0.605 and app_prob is not None and app_prob >= 0.14
+            strong_clf = app_enrolled_sim >= 0.575 and app_prob is not None and app_prob >= 0.14
             strong_cos = app_enrolled_sim >= max(0.68, self.config.appearance_match_threshold) and (
                 app_prob is None or app_prob >= 0.12
             )
@@ -739,20 +743,25 @@ class CrossingReIDMatcher:
                 fsim_check: Optional[float] = None
                 if face_vec is not None and prof.face_embeddings and det_score >= 0.58:
                     fsim_check = _max_same_shape_cosine(face_vec, prof.face_embeddings)
-                    app_ok = (
-                        app_v is not None
-                        and (_max_same_shape_cosine(app_v, prof.appearance_embeddings) or 0.0) >= 0.68
-                    )
-                    if fsim_check is not None and fsim_check < 0.28 and (
-                        det_score >= 0.82 or (det_score >= 0.62 and not app_ok)
-                    ):
-                        mm = self._track_face_mismatch.get(tkey, 0) + 1
-                        self._track_face_mismatch[tkey] = mm
-                        if mm >= 2:
-                            self._evict_track_binding(tkey)
-                            used_pids_in_cam.discard(pid)
-                            unbound_objs.append(obj)
-                            continue
+                    if fsim_check is not None and fsim_check < 0.28:
+                        if det_score < 0.84 and det_score >= 0.62 and app_v is None:
+                            app_v = self.extract_appearance_embedding(self._extract_person_crop(frame_bgr, tuple(float(v) for v in obj.box_xyxy)))
+                        app_prob_check = self._predict_clf_prob(app_v, prof.app_clf_w, prof.app_clf_b)
+                        app_ok = (
+                            app_v is not None
+                            and (
+                                (app_prob_check is not None and app_prob_check >= 0.14)
+                                or (_max_same_shape_cosine(app_v, prof.appearance_embeddings) or 0.0) >= 0.68
+                            )
+                        )
+                        if det_score >= 0.84 or (det_score >= 0.62 and not app_ok):
+                            mm = self._track_face_mismatch.get(tkey, 0) + 1
+                            self._track_face_mismatch[tkey] = mm
+                            if mm >= 2:
+                                self._evict_track_binding(tkey)
+                                used_pids_in_cam.discard(pid)
+                                unbound_objs.append(obj)
+                                continue
                     elif fsim_check is not None and fsim_check >= 0.34:
                         self._track_face_mismatch[tkey] = 0
 
