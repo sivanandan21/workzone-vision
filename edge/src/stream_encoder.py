@@ -115,11 +115,11 @@ class Fmp4H264Encoder:
                     "zerolatency": "1",
                     "profile": "high",
                     "rc": "vbr",
-                    "cq": "17",
+                    "cq": "22",
                     "spatial_aq": "1",
                     "aq-strength": "8",
                     "maxrate": f"{self.bitrate_kbps}k",
-                    "bufsize": f"{self.bitrate_kbps * 2}k",
+                    "bufsize": f"{self.bitrate_kbps}k",
                     "g": str(self.gop_frames),
                     "bf": "0",
                     "delay": "0",
@@ -285,6 +285,7 @@ class AsyncLiveStreamPusher:
         self._ws_disabled_until: Dict[str, float] = {}
         self._ws_connected: Dict[str, bool] = {}
         self._encoder_reset_needed: Dict[str, bool] = {}
+        self._ws_drop_until_keyframe: Dict[str, bool] = {}
 
     def ws_streaming_active(self, cam_id: str) -> bool:
         """Return True when PyAV + websockets H.264 WS upload should be used for this camera."""
@@ -325,7 +326,7 @@ class AsyncLiveStreamPusher:
                 self._ensure_ws_worker(cam_id)
                 if self._ws_connected.get(cam_id, False):
                     q = self._ws_queues[cam_id]
-                    if len(q) < 40:
+                    if len(q) <= 3:
                         q.append(b"\x04" + jpeg_bytes)
                         self._ws_events[cam_id].set()
                     return
@@ -350,21 +351,24 @@ class AsyncLiveStreamPusher:
                 pkt_init = b"\x01" + init_bytes
                 self._ws_init_cache[cam_id] = pkt_init
                 self._ws_gop_cache[cam_id] = []
+                self._ws_drop_until_keyframe[cam_id] = False
                 q.append(pkt_init)
             for is_kf, frag_bytes in fragments:
                 pkt = (b"\x02" if is_kf else b"\x03") + frag_bytes
                 if is_kf:
                     self._ws_gop_cache[cam_id] = [pkt]
-                elif cam_id in self._ws_gop_cache and len(self._ws_gop_cache[cam_id]) < 60:
-                    self._ws_gop_cache[cam_id].append(pkt)
+                    self._ws_drop_until_keyframe[cam_id] = False
+                else:
+                    if self._ws_drop_until_keyframe.get(cam_id, False):
+                        continue
+                    if cam_id in self._ws_gop_cache and len(self._ws_gop_cache[cam_id]) < 30:
+                        self._ws_gop_cache[cam_id].append(pkt)
                 q.append(pkt)
 
-            # Bound lag under Wi-Fi / WAN stalls by resetting cleanly on next keyframe
-            if len(q) > 10:
+            # Bound lag under Wi-Fi / WAN stalls by skipping deltas until next natural keyframe without MediaSource reset
+            if len(q) > 16:
                 q.clear()
-                if cam_id in self._ws_init_cache:
-                    q.append(self._ws_init_cache[cam_id])
-                self._encoder_reset_needed[cam_id] = True
+                self._ws_drop_until_keyframe[cam_id] = True
             self._ws_events[cam_id].set()
 
     def stop(self) -> None:

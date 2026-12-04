@@ -218,8 +218,8 @@ class EdgePipelineProcessor:
             try:
                 cam_cfg = self.config.cameras.get(cam_id)
                 fps = int(round(cam_cfg.target_fps)) if cam_cfg is not None else 15
-                bitrate = 2200 if self._active_stream_count > 1 else 3500
-                existing = Fmp4H264Encoder(width=dst_w, height=dst_h, fps=fps, bitrate_kbps=bitrate, gop_frames=20)
+                bitrate = 550 if self._active_stream_count > 1 else 1400
+                existing = Fmp4H264Encoder(width=dst_w, height=dst_h, fps=fps, bitrate_kbps=bitrate, gop_frames=18)
                 self._fmp4_encoders[cam_id] = existing
             except ImportError:
                 return None
@@ -234,7 +234,7 @@ class EdgePipelineProcessor:
         frame_h: int,
         face_boxes_labels: Optional[List[Tuple[Tuple[float, ...], str]]] = None,
     ) -> None:
-        """Encode crisp low-latency QHD+ (1920x1440) H.264 fMP4 WebSocket stream (or JPEG HTTP fallback)."""
+        """Encode crisp low-latency 1440x1080/QHD+ H.264 fMP4 WebSocket stream (or JPEG HTTP fallback)."""
         if self._preview_pusher is None:
             return
         now = time.time()
@@ -248,10 +248,11 @@ class EdgePipelineProcessor:
             snap_w, snap_h = compute_display_resolution(frame_w, frame_h, target_height=None)
             clarity_native = enhance_cctv_clarity_bgr(frame_bgr)
             live_ts_label = datetime.fromtimestamp(now).strftime("%d %b %Y  %I:%M:%S %p")
-            target_height = 1440 if (ws_active and cam_id not in self._no_4k_fallback) else None
+            want_qhd = ws_active and self._active_stream_count == 1 and cam_id not in self._no_4k_fallback
+            target_height = 1440 if want_qhd else None
             dst_w, dst_h = compute_display_resolution(frame_w, frame_h, target_height=target_height)
 
-            # Primary: H.264 QHD+ (1920x1440) Spatial-AQ ultra-low-latency hardware fMP4 stream via WebSocket
+            # Primary: H.264 hardware fMP4 stream via WebSocket tuned to zero-backlog Wi-Fi bitrate
             if ws_active:
                 encoder = self._get_or_create_fmp4_encoder(cam_id, dst_w, dst_h)
                 if encoder is not None:
@@ -279,14 +280,10 @@ class EdgePipelineProcessor:
                         init_seg, frags = encoder.encode_frame(annotated, timestamp=now)
                         if init_seg is not None or frags:
                             self._preview_pusher.submit_fmp4(cam_id, init_seg, frags)
-                        if (now - self._last_snapshot_push.get(cam_id, 0.0)) >= 1.5:
+                        if (now - self._last_snapshot_push.get(cam_id, 0.0)) >= 3.5:
                             self._last_snapshot_push[cam_id] = now
-                            snap_img = (
-                                cv2.resize(annotated, (snap_w, snap_h), interpolation=cv2.INTER_AREA)
-                                if (dst_w != snap_w or dst_h != snap_h)
-                                else annotated
-                            )
-                            ok, snap_buf = cv2.imencode(".jpg", snap_img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+                            snap_img = cv2.resize(annotated, (720, 540), interpolation=cv2.INTER_AREA)
+                            ok, snap_buf = cv2.imencode(".jpg", snap_img, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
                             if ok:
                                 self._preview_pusher.submit(cam_id, snap_buf.tobytes())
                         return

@@ -64,6 +64,7 @@ export function LiveCameraPlayer({
     let seenKeyframe = false;
     let queue: Uint8Array[] = [];
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let catchupTimer: ReturnType<typeof setInterval> | null = null;
 
     const cleanupMse = () => {
       queue = [];
@@ -141,11 +142,11 @@ export function LiveCameraPlayer({
             if (sourceBuffer.buffered.length > 0) {
               const end = sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1);
               const lag = end - v.currentTime;
-              if (lag > 0.32) {
-                v.currentTime = Math.max(0, end - 0.03);
+              if (lag > 0.65) {
+                v.currentTime = Math.max(0, end - 0.16);
                 v.playbackRate = 1.0;
-              } else if (lag > 0.16) {
-                v.playbackRate = 1.15;
+              } else if (lag > 0.30) {
+                v.playbackRate = 1.2;
               } else if (v.playbackRate !== 1.0) {
                 v.playbackRate = 1.0;
               }
@@ -193,7 +194,7 @@ export function LiveCameraPlayer({
         } else if (!seenKeyframe) {
           return;
         }
-        if (queue.length > 40) {
+        if (queue.length > 15) {
           // Drop queued fragments if browser paused and wait cleanly for next keyframe
           queue = [];
           seenKeyframe = false;
@@ -215,10 +216,25 @@ export function LiveCameraPlayer({
     };
 
     connectWs();
+    catchupTimer = setInterval(() => {
+      const v = videoRef.current;
+      if (cancelled || !v || !sourceBuffer || sourceBuffer.updating) return;
+      if (sourceBuffer.buffered.length > 0) {
+        const end = sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1);
+        if (end - v.currentTime > 0.9) {
+          v.currentTime = Math.max(0, end - 0.16);
+          v.playbackRate = 1.0;
+          if (v.paused) {
+            v.play().catch(() => {});
+          }
+        }
+      }
+    }, 1000);
 
     return () => {
       cancelled = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (catchupTimer) clearInterval(catchupTimer);
       if (ws) {
         try {
           ws.close();

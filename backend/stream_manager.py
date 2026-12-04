@@ -113,7 +113,7 @@ class LiveStreamHub:
                 self._fmp4_gop[camera_id] = [packet]
             else:
                 gop = self._fmp4_gop[camera_id]
-                if len(gop) < 90:
+                if len(gop) < 24:
                     gop.append(packet)
             self._broadcast_fmp4(camera_id, packet)
 
@@ -122,7 +122,7 @@ class LiveStreamHub:
         camera_id: str,
         loop: asyncio.AbstractEventLoop,
     ) -> Tuple[Optional[bytes], List[bytes], asyncio.Queue]:
-        queue: asyncio.Queue = asyncio.Queue(maxsize=90)
+        queue: asyncio.Queue = asyncio.Queue(maxsize=24)
         with self._cond:
             init_bytes = self._fmp4_init.get(camera_id)
             gop_packets = list(self._fmp4_gop.get(camera_id, []))
