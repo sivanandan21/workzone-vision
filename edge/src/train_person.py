@@ -59,7 +59,7 @@ def _detect_best_face_in_crop(
             if max(ry, ly) > by_f + 0.72 * bh_f or min(ry, ly) < by_f - 0.10 * bh_f:
                 continue
             eye_dx = abs(lx - rx)
-            if require_eye_separation and (eye_dx < 0.045 * bw_f or eye_dx > 0.88 * bw_f):
+            if require_eye_separation and (eye_dx < 0.09 * bw_f or eye_dx > 0.88 * bw_f):
                 continue
             if abs(ly - ry) > 0.45 * bh_f or ny < min(ry, ly) - 0.08 * bh_f:
                 continue
@@ -306,7 +306,7 @@ def train_target_person(
             if aug_res is not None:
                 avec = _extract_sface(reid._face_recognizer, vimg, aug_res[0])
                 face_aug_vecs.append(avec)
-                if vtag in ("flip", "dvr_clahe", "lowres"):
+                if vtag in ("flip", "dvr_clahe"):
                     face_embeddings.append(avec)
 
     app_embeddings: List[np.ndarray] = []

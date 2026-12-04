@@ -317,7 +317,7 @@ class CrossingReIDMatcher:
                 if max(ry, ly) > by_f + 0.72 * bh_f or min(ry, ly) < by_f - 0.10 * bh_f:
                     return None
                 eye_dx = abs(lx - rx)
-                if eye_dx < 0.045 * bw_f or eye_dx > 0.88 * bw_f or abs(ly - ry) > 0.45 * bh_f:
+                if eye_dx < 0.08 * bw_f or eye_dx > 0.88 * bw_f or abs(ly - ry) > 0.45 * bh_f:
                     return None
                 if ny < min(ry, ly) - 0.08 * bh_f:
                     return None
@@ -532,10 +532,7 @@ class CrossingReIDMatcher:
             face_sim = _max_same_shape_cosine(face_vec, profile.face_embeddings)
         face_prob = self._predict_clf_prob(face_vec, profile.face_clf_w, profile.face_clf_b)
 
-        # Reject appearance match immediately if a clear visible face contradicts this enrolled person
-        if face_vec is not None and face_score >= 0.58 and face_sim is not None and face_sim < 0.34:
-            return 0.0, 0.0, False, "face_contradicted"
-
+        # Reject appearance match immediately if a clear upright face contradicts this enrolled person
         app_enrolled_sim: Optional[float] = None
         if app_vec is not None and profile.appearance_embeddings:
             app_enrolled_sim = _max_same_shape_cosine(app_vec, profile.appearance_embeddings)
@@ -554,19 +551,23 @@ class CrossingReIDMatcher:
             default=0.0,
         )
 
-        # 1. Biometric Face Match (clothing-invariant, guarded against single-frame borderline YuNet hair blips)
+        if face_vec is not None and face_sim is not None:
+            clear_frontal_contradiction = face_score >= 0.82 and face_sim < 0.28
+            moderate_contradiction = face_score >= 0.62 and face_sim < 0.32 and (app_enrolled_sim or 0.0) < 0.68
+            if clear_frontal_contradiction or moderate_contradiction:
+                return 0.0, 0.0, False, "face_contradicted"
+
+        # 1. Biometric Face Match (clothing-invariant, guarded against low-res/profile hallucinations)
         f_thresh = max(0.42, self.config.face_match_threshold)
-        if face_sim is not None and face_score >= 0.58:
-            strong_face = face_score >= 0.64 and (
-                face_sim >= 0.48 or (face_sim >= 0.43 and face_prob is not None and face_prob >= 0.90)
-            )
+        if face_sim is not None and face_score >= 0.62:
+            strong_face = face_score >= 0.68 and face_sim >= 0.48
             body_corroborated = face_sim >= f_thresh and best_app >= 0.58
-            multi_frame_face = face_score >= 0.60 and face_sim >= f_thresh and face_hits >= 2
+            multi_frame_face = face_score >= 0.64 and face_sim >= 0.45 and face_hits >= 2
             if strong_face or body_corroborated or multi_frame_face:
                 return 1.0 + face_sim, float(face_sim), True, "enrolled_face"
 
         # 2. Multi-modal Hybrid Face + Body Match (handles tilted/partially occluded doorway faces)
-        if face_sim is not None and face_score >= 0.58 and face_sim >= 0.36 and best_app >= 0.62:
+        if face_sim is not None and face_score >= 0.60 and face_sim >= 0.36 and best_app >= 0.62:
             hyb = 0.55 * face_sim + 0.45 * best_app
             if hyb >= 0.52:
                 return 0.9 + hyb, float(hyb), True, "enrolled_hybrid"
@@ -577,16 +578,16 @@ class CrossingReIDMatcher:
             and profile.last_session_camera_id
             and profile.last_session_camera_id != camera_id
             and (now_epoch - profile.last_session_seen_epoch) <= self.config.cross_camera_window_seconds
-            and best_app >= 0.62
-            and (app_prob is None or app_prob >= 0.45 or (app_session_sim or 0.0) >= 0.72)
+            and best_app >= 0.64
+            and (app_prob is None or app_prob >= 0.15 or (app_session_sim or 0.0) >= 0.72)
         ):
             return 0.6 + best_app, float(best_app), False, "cross_cam_handoff"
 
         # 4. Enrolled Multi-View Body (e.g. back/bent/seated view) or Session Clothing Continuity
         if app_enrolled_sim is not None:
-            strong_clf = app_enrolled_sim >= 0.63 and app_prob is not None and app_prob >= 0.80
+            strong_clf = app_enrolled_sim >= 0.635 and app_prob is not None and app_prob >= 0.42
             strong_cos = app_enrolled_sim >= max(0.68, self.config.appearance_match_threshold) and (
-                app_prob is None or app_prob >= 0.60
+                app_prob is None or app_prob >= 0.15
             )
             if (strong_clf or strong_cos) and (obs_count >= 2 or app_enrolled_sim >= 0.72):
                 return 0.4 + app_enrolled_sim, float(app_enrolled_sim), False, "enrolled_body"
@@ -734,10 +735,17 @@ class CrossingReIDMatcher:
                 fbox = ff[0] if ff else None
                 det_score = ff[1] if ff else 0.0
                 face_vec = ff[2] if ff else None
+                app_v = per_track_app.get(obj.track_id)
                 fsim_check: Optional[float] = None
                 if face_vec is not None and prof.face_embeddings and det_score >= 0.58:
                     fsim_check = _max_same_shape_cosine(face_vec, prof.face_embeddings)
-                    if fsim_check is not None and fsim_check < 0.28 and det_score >= 0.60:
+                    app_ok = (
+                        app_v is not None
+                        and (_max_same_shape_cosine(app_v, prof.appearance_embeddings) or 0.0) >= 0.68
+                    )
+                    if fsim_check is not None and fsim_check < 0.28 and (
+                        det_score >= 0.82 or (det_score >= 0.62 and not app_ok)
+                    ):
                         mm = self._track_face_mismatch.get(tkey, 0) + 1
                         self._track_face_mismatch[tkey] = mm
                         if mm >= 2:
@@ -750,7 +758,6 @@ class CrossingReIDMatcher:
 
                 prof.last_session_seen_epoch = now
                 prof.last_session_camera_id = camera_id
-                app_v = per_track_app.get(obj.track_id)
                 if (
                     app_v is not None
                     and not is_overlapped.get(obj.track_id, False)
