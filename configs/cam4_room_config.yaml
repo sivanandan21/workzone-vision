@@ -47,13 +47,21 @@ cameras:
       deadband_ratio: 0.05
 
 reid:
-  strict_target_mode: false
-  allow_unknown_fallback: true
-  auto_enroll_from_live: true
+  strict_target_mode: true
+  allow_unknown_fallback: false
+  auto_enroll_from_live: false
+  bystander_label: "Person"
   live_registry_db_path: "edge/data/live_identities.db"
   live_crops_dir: "data/enrolled_students"
-  appearance_match_threshold: 0.62
+  face_match_threshold: 0.42
+  appearance_match_threshold: 0.66
+  combined_match_threshold: 0.56
+  match_margin_threshold: 0.05
   cross_camera_window_seconds: 15
+  enrolled_students:
+    "VIGU":
+      display_name: "VIGU"
+      references_dir: "data/enrolled_students/vigu"
 
 cloud:
   transport: "https"

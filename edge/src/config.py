@@ -65,6 +65,7 @@ class EnrolledStudentProfileConfig(BaseModel):
 class ReIDConfig(BaseModel):
     strict_target_mode: bool = True
     allow_unknown_fallback: bool = False
+    bystander_label: str = "Person"
     face_match_threshold: float = 0.42
     appearance_match_threshold: float = 0.68
     combined_match_threshold: float = 0.58

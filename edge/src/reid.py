@@ -24,6 +24,12 @@ class EnrolledProfile:
     face_embeddings: List[np.ndarray] = field(default_factory=list)
     appearance_embeddings: List[np.ndarray] = field(default_factory=list)
     session_appearance: Optional[np.ndarray] = None
+    face_clf_w: Optional[np.ndarray] = None
+    face_clf_b: float = 0.0
+    app_clf_w: Optional[np.ndarray] = None
+    app_clf_b: float = 0.0
+    last_session_seen_epoch: float = 0.0
+    last_session_camera_id: str = ""
 
 
 @dataclass
@@ -61,6 +67,7 @@ class CrossingReIDMatcher:
         self._track_face_cache: Dict[Tuple[str, int], Tuple[float, float, float, float, float]] = {}
         self._bound_frame_count: Dict[Tuple[str, int], int] = {}
         self._track_face_mismatch: Dict[Tuple[str, int], int] = {}
+        self._active_owner_is_face: Dict[str, bool] = {}
         self._next_anon_num = 1
         self._face_lock = threading.Lock()
         self._reid_lock = threading.Lock()
@@ -118,6 +125,10 @@ class CrossingReIDMatcher:
                 opts.intra_op_num_threads = 4
             self._reid_ort = ort.InferenceSession(str(reid_path), sess_options=opts, providers=provs)
 
+    def has_enrolled_profiles(self) -> bool:
+        """Return True when target profiles (e.g., VIGU) are pre-enrolled."""
+        return bool(self._profiles)
+
     def _load_enrolled_profiles(self) -> None:
         for pid, prof_cfg in self.config.enrolled_students.items():
             profile = EnrolledProfile(
@@ -127,12 +138,44 @@ class CrossingReIDMatcher:
             )
             if prof_cfg.references_dir:
                 ref_dir = Path(prof_cfg.references_dir)
-                if ref_dir.is_dir():
+                npz_path = ref_dir / "trained_profile.npz"
+                loaded_npz = False
+                if npz_path.is_file():
+                    try:
+                        with np.load(str(npz_path), allow_pickle=False) as data:
+                            if "face_embeddings" in data:
+                                profile.face_embeddings = [
+                                    _l2_normalize(np.asarray(v, dtype=np.float32).flatten())
+                                    for v in data["face_embeddings"]
+                                ]
+                            if "app_embeddings" in data and self._reid_ort is not None:
+                                profile.appearance_embeddings = [
+                                    _l2_normalize(np.asarray(v, dtype=np.float32).flatten())
+                                    for v in data["app_embeddings"]
+                                ]
+                            if "face_w" in data and "face_b" in data:
+                                profile.face_clf_w = np.asarray(data["face_w"], dtype=np.float32).flatten()
+                                profile.face_clf_b = float(np.asarray(data["face_b"], dtype=np.float32).flatten()[0])
+                            if "app_w" in data and "app_b" in data and self._reid_ort is not None:
+                                profile.app_clf_w = np.asarray(data["app_w"], dtype=np.float32).flatten()
+                                profile.app_clf_b = float(np.asarray(data["app_b"], dtype=np.float32).flatten()[0])
+                            loaded_npz = bool(profile.face_embeddings or profile.appearance_embeddings)
+                    except Exception:
+                        loaded_npz = False
+                if not loaded_npz and ref_dir.is_dir():
                     for img_file in sorted(ref_dir.iterdir()):
                         if img_file.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}:
                             bgr = cv2.imread(str(img_file))
                             if bgr is not None:
                                 self._add_reference_crop(profile, bgr)
+                elif loaded_npz and self._reid_ort is None and ref_dir.is_dir():
+                    for img_file in sorted(ref_dir.iterdir()):
+                        if img_file.name.startswith("body_") and img_file.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}:
+                            bgr = cv2.imread(str(img_file))
+                            if bgr is not None:
+                                app_v = self.extract_appearance_embedding(bgr)
+                                if app_v is not None:
+                                    profile.appearance_embeddings.append(app_v)
             self._profiles[pid] = profile
 
     def register_student_reference(
@@ -172,7 +215,8 @@ class CrossingReIDMatcher:
             _, faces = self._face_detector.detect(work)
             if faces is None or len(faces) == 0:
                 return None
-            aligned = self._face_recognizer.alignCrop(work, faces[0])
+            best_face = max(faces, key=lambda row: float(row[-1]))
+            aligned = self._face_recognizer.alignCrop(work, best_face)
             feat = self._face_recognizer.feature(aligned).flatten().astype(np.float32)
         return _l2_normalize(feat)
 
@@ -232,7 +276,7 @@ class CrossingReIDMatcher:
         uy1 = max(0, int(round(y1)) - 4)
         ux1 = max(0, int(round(x1)))
         ux2 = min(img_w, int(round(x2)))
-        uy2 = min(img_h, int(round(y1 + bh * 0.40)) + 4)
+        uy2 = min(img_h, int(round(y1 + bh * 0.45)) + 4)
         crop = frame_bgr[uy1:uy2, ux1:ux2]
         if crop.size == 0 or crop.shape[0] < 24 or crop.shape[1] < 24:
             return None
@@ -273,7 +317,7 @@ class CrossingReIDMatcher:
                 if max(ry, ly) > by_f + 0.72 * bh_f or min(ry, ly) < by_f - 0.10 * bh_f:
                     return None
                 eye_dx = abs(lx - rx)
-                if eye_dx < 0.08 * bw_f or eye_dx > 0.88 * bw_f or abs(ly - ry) > 0.45 * bh_f:
+                if eye_dx < 0.045 * bw_f or eye_dx > 0.88 * bw_f or abs(ly - ry) > 0.45 * bh_f:
                     return None
                 if ny < min(ry, ly) - 0.08 * bh_f:
                     return None
@@ -366,6 +410,437 @@ class CrossingReIDMatcher:
         self._bound_frame_count.pop(tkey, None)
         self._track_face_mismatch.pop(tkey, None)
 
+    @staticmethod
+    def _predict_clf_prob(
+        vec: Optional[np.ndarray],
+        weights: Optional[np.ndarray],
+        bias: float,
+    ) -> Optional[float]:
+        if vec is None or weights is None or vec.shape != weights.shape:
+            return None
+        logit = float(np.clip(float(np.dot(vec, weights)) + bias, -20.0, 20.0))
+        return float(1.0 / (1.0 + np.exp(-logit)))
+
+    def _extract_faces_dedup(
+        self,
+        camera_id: str,
+        frame_bgr: np.ndarray,
+        tracked_objects: Sequence[TrackedObject],
+        plan_by_tid: Dict[int, Tuple[Optional[str], bool, bool, int]],
+    ) -> Dict[int, Optional[Tuple[Tuple[float, float, float, float], float, Optional[np.ndarray]]]]:
+        """Extract/project per-track faces and deduplicate overlapping boxes claiming the same face."""
+        per_track_face: Dict[int, Optional[Tuple[Tuple[float, float, float, float], float, Optional[np.ndarray]]]] = {}
+        claimed_faces: List[Tuple[int, float, float, float]] = []
+        for obj in tracked_objects:
+            tkey = (camera_id, obj.track_id)
+            box = tuple(float(v) for v in obj.box_xyxy)
+            _, run_yunet, embed_face, _ = plan_by_tid[obj.track_id]
+            ff: Optional[Tuple[Tuple[float, float, float, float], float, Optional[np.ndarray]]] = None
+            if run_yunet:
+                ff = self._extract_face_in_box(frame_bgr, box, embed_face=embed_face)
+                if ff is not None:
+                    fbox, det_score, _ = ff
+                    bw = max(1.0, box[2] - box[0])
+                    bh = max(1.0, box[3] - box[1])
+                    self._track_face_cache[tkey] = (
+                        (fbox[0] - box[0]) / bw,
+                        (fbox[1] - box[1]) / bh,
+                        (fbox[2] - box[0]) / bw,
+                        (fbox[3] - box[1]) / bh,
+                        det_score,
+                    )
+                else:
+                    self._track_face_cache.pop(tkey, None)
+            else:
+                cached = self._track_face_cache.get(tkey)
+                if cached is not None:
+                    bw = max(1.0, box[2] - box[0])
+                    bh = max(1.0, box[3] - box[1])
+                    ff = (
+                        (
+                            box[0] + cached[0] * bw,
+                            box[1] + cached[1] * bh,
+                            box[0] + cached[2] * bw,
+                            box[1] + cached[3] * bh,
+                        ),
+                        cached[4],
+                        None,
+                    )
+
+            per_track_face[obj.track_id] = ff
+            if ff is not None:
+                fbox, _, _ = ff
+                fcx = 0.5 * (fbox[0] + fbox[2])
+                fcy = 0.5 * (fbox[1] + fbox[3])
+                hx = 0.5 * (box[0] + box[2])
+                hy = box[1] + 0.16 * max(1.0, box[3] - box[1])
+                hdist = float(np.hypot(fcx - hx, fcy - hy))
+                dup_owner: Optional[int] = None
+                for i, (other_tid, ocx, ocy, odist) in enumerate(claimed_faces):
+                    if np.hypot(fcx - ocx, fcy - ocy) < 28.0:
+                        if hdist < odist:
+                            per_track_face[other_tid] = None
+                            claimed_faces[i] = (obj.track_id, fcx, fcy, hdist)
+                        else:
+                            per_track_face[obj.track_id] = None
+                        dup_owner = other_tid
+                        break
+                if dup_owner is None:
+                    claimed_faces.append((obj.track_id, fcx, fcy, hdist))
+        return per_track_face
+
+    @staticmethod
+    def _compute_overlap_flags(tracked_objects: Sequence[TrackedObject]) -> Dict[int, bool]:
+        """Flag tracks whose bounding boxes heavily overlap another person in the frame."""
+        is_overlapped: Dict[int, bool] = {}
+        for i, obj_a in enumerate(tracked_objects):
+            ba = obj_a.box_xyxy
+            area_a = max(1.0, float((ba[2] - ba[0]) * (ba[3] - ba[1])))
+            ov = False
+            for j, obj_b in enumerate(tracked_objects):
+                if i == j:
+                    continue
+                bb = obj_b.box_xyxy
+                ix1 = max(float(ba[0]), float(bb[0]))
+                iy1 = max(float(ba[1]), float(bb[1]))
+                ix2 = min(float(ba[2]), float(bb[2]))
+                iy2 = min(float(ba[3]), float(bb[3]))
+                if ix2 > ix1 and iy2 > iy1:
+                    inter = (ix2 - ix1) * (iy2 - iy1)
+                    area_b = max(1.0, float((bb[2] - bb[0]) * (bb[3] - bb[1])))
+                    iou = inter / max(1.0, area_a + area_b - inter)
+                    if iou >= 0.22 or (inter / area_a) >= 0.35:
+                        ov = True
+                        break
+            is_overlapped[obj_a.track_id] = ov
+        return is_overlapped
+
+    def _score_enrolled_live_candidate(
+        self,
+        profile: EnrolledProfile,
+        face_vec: Optional[np.ndarray],
+        face_score: float,
+        app_vec: Optional[np.ndarray],
+        camera_id: str,
+        now_epoch: float,
+        obs_count: int,
+    ) -> Tuple[float, float, bool, str]:
+        """Score an enrolled profile against a live track, returning (assign_score, conf, is_face, method)."""
+        face_sim: Optional[float] = None
+        if face_vec is not None and profile.face_embeddings:
+            face_sim = _max_same_shape_cosine(face_vec, profile.face_embeddings)
+        face_prob = self._predict_clf_prob(face_vec, profile.face_clf_w, profile.face_clf_b)
+
+        # Reject appearance match immediately if a clear visible face contradicts this enrolled person
+        if face_vec is not None and face_score >= 0.58 and face_sim is not None and face_sim < 0.34:
+            return 0.0, 0.0, False, "face_contradicted"
+
+        app_enrolled_sim: Optional[float] = None
+        if app_vec is not None and profile.appearance_embeddings:
+            app_enrolled_sim = _max_same_shape_cosine(app_vec, profile.appearance_embeddings)
+        app_session_sim: Optional[float] = None
+        if (
+            app_vec is not None
+            and profile.session_appearance is not None
+            and (now_epoch - profile.last_session_seen_epoch) <= 1800.0
+            and app_vec.shape == profile.session_appearance.shape
+        ):
+            app_session_sim = float(np.dot(app_vec, profile.session_appearance))
+        app_prob = self._predict_clf_prob(app_vec, profile.app_clf_w, profile.app_clf_b)
+
+        best_app = max(
+            [v for v in (app_enrolled_sim, app_session_sim) if v is not None],
+            default=0.0,
+        )
+
+        # 1. Biometric Face Match (clothing-invariant across any outfit or camera angle)
+        f_thresh = max(0.42, self.config.face_match_threshold)
+        if face_sim is not None and (
+            face_sim >= f_thresh or (face_sim >= 0.38 and face_prob is not None and face_prob >= 0.85)
+        ):
+            return 1.0 + face_sim, float(face_sim), True, "enrolled_face"
+
+        # 2. Multi-modal Hybrid Face + Body Match (handles tilted/partially occluded doorway faces)
+        if face_sim is not None and face_sim >= 0.35 and best_app >= 0.62:
+            hyb = 0.55 * face_sim + 0.45 * best_app
+            if hyb >= 0.50:
+                return 0.9 + hyb, float(hyb), True, "enrolled_hybrid"
+
+        # 3. Cross-camera departure handoff (within configured transition window)
+        if (
+            camera_id
+            and profile.last_session_camera_id
+            and profile.last_session_camera_id != camera_id
+            and (now_epoch - profile.last_session_seen_epoch) <= self.config.cross_camera_window_seconds
+            and best_app >= 0.62
+            and (app_prob is None or app_prob >= 0.45 or (app_session_sim or 0.0) >= 0.72)
+        ):
+            return 0.6 + best_app, float(best_app), False, "cross_cam_handoff"
+
+        # 4. Enrolled Multi-View Body (e.g. back/bent/seated view) or Session Clothing Continuity
+        if app_enrolled_sim is not None:
+            strong_clf = app_enrolled_sim >= 0.63 and app_prob is not None and app_prob >= 0.80
+            strong_cos = app_enrolled_sim >= max(0.68, self.config.appearance_match_threshold) and (
+                app_prob is None or app_prob >= 0.60
+            )
+            if (strong_clf or strong_cos) and (obs_count >= 2 or app_enrolled_sim >= 0.72):
+                return 0.4 + app_enrolled_sim, float(app_enrolled_sim), False, "enrolled_body"
+
+        if app_session_sim is not None and app_session_sim >= 0.80 and obs_count >= 2:
+            return 0.35 + app_session_sim, float(app_session_sim), False, "session_body"
+
+        return 0.0, 0.0, False, "unmatched"
+
+    def recognize_enrolled_live_frame(
+        self,
+        camera_id: str,
+        frame_bgr: np.ndarray,
+        tracked_objects: Sequence[TrackedObject],
+        timestamp_epoch: Optional[float] = None,
+    ) -> Tuple[List[Tuple[Tuple[float, ...], str]], Dict[int, str]]:
+        """Identify enrolled target people (e.g. VIGU) across both cameras; label everyone else cleanly."""
+        if not self._profiles or frame_bgr is None or frame_bgr.size == 0:
+            return [], {}
+
+        now = time.time() if timestamp_epoch is None else float(timestamp_epoch)
+        bystander_lbl = self.config.bystander_label or "Person"
+        used_pids_in_cam: Set[str] = set()
+        plan_by_tid: Dict[int, Tuple[Optional[str], bool, bool, int]] = {}
+
+        with self._live_state_lock:
+            for obj in tracked_objects:
+                tkey = (camera_id, obj.track_id)
+                bound = self._track_to_person.get(tkey)
+                pid: Optional[str] = None
+                if bound is not None:
+                    pid = bound[0]
+                    owner = self._active_owner_by_pid.get(pid)
+                    if owner is not None and owner[0] != camera_id and (now - owner[3]) <= 2.5:
+                        my_lock = self._pid_lock_time.get(tkey, now)
+                        if owner[2] <= my_lock:
+                            self._evict_track_binding(tkey)
+                            pid = None
+                        else:
+                            self._active_owner_by_pid[pid] = (camera_id, obj.track_id, my_lock, now)
+                    if pid is not None and pid in self._profiles:
+                        if pid not in used_pids_in_cam:
+                            used_pids_in_cam.add(pid)
+                            self._active_owner_by_pid[pid] = (
+                                camera_id,
+                                obj.track_id,
+                                self._pid_lock_time.get(tkey, now),
+                                now,
+                            )
+                        else:
+                            self._evict_track_binding(tkey)
+                            pid = None
+                    else:
+                        pid = None
+
+                if pid is not None:
+                    bcount = self._bound_frame_count.get(tkey, 0) + 1
+                    self._bound_frame_count[tkey] = bcount
+                    embed_face = (bcount <= 4) or (bcount % 2 == 1)
+                    plan_by_tid[obj.track_id] = (pid, embed_face, embed_face, bcount)
+                else:
+                    prev_obs = self._pending_obs.get(tkey)
+                    obs_num = (int(prev_obs.get("obs_count", 0)) + 1) if prev_obs is not None else 1
+                    self._pending_obs[tkey] = {
+                        "obs_count": obs_num,
+                        "app_vec": prev_obs.get("app_vec") if prev_obs is not None else None,
+                        "last_epoch": now,
+                    }
+                    plan_by_tid[obj.track_id] = (None, True, True, obs_num)
+
+            for opid, oinfo in list(self._active_owner_by_pid.items()):
+                if oinfo[0] == camera_id and opid not in used_pids_in_cam:
+                    self._active_owner_by_pid.pop(opid, None)
+                    self._active_owner_is_face.pop(opid, None)
+            self._active_pids_by_cam[camera_id] = (set(used_pids_in_cam), now)
+
+        per_track_face = self._extract_faces_dedup(camera_id, frame_bgr, tracked_objects, plan_by_tid)
+        is_overlapped = self._compute_overlap_flags(tracked_objects)
+
+        per_track_app: Dict[int, Optional[np.ndarray]] = {}
+        bound_app_budget = 1
+        for obj in tracked_objects:
+            tkey = (camera_id, obj.track_id)
+            planned_pid, _, _, obs_seq = plan_by_tid[obj.track_id]
+            box = tuple(float(v) for v in obj.box_xyxy)
+            if planned_pid is not None:
+                last_ref = self._last_app_refresh.get(tkey, 0.0)
+                want_app = (
+                    bound_app_budget > 0
+                    and not is_overlapped.get(obj.track_id, False)
+                    and (now - last_ref) >= 8.0
+                )
+                if want_app:
+                    crop = self._extract_person_crop(frame_bgr, box)
+                    app_v = self.extract_appearance_embedding(crop)
+                    if app_v is not None:
+                        self._last_app_refresh[tkey] = now
+                        bound_app_budget -= 1
+                    per_track_app[obj.track_id] = app_v
+                else:
+                    per_track_app[obj.track_id] = None
+            else:
+                pending = self._pending_obs.get(tkey, {})
+                cached_app = pending.get("app_vec")
+                run_app = self._reid_ort is None or obs_seq in (1, 4, 8, 14) or cached_app is None
+                if run_app:
+                    crop = self._extract_person_crop(frame_bgr, box)
+                    if crop is None:
+                        crop = obj.sharpest_crop_bgr
+                    app_v = self.extract_appearance_embedding(crop)
+                    if app_v is not None and tkey in self._pending_obs:
+                        self._pending_obs[tkey]["app_vec"] = app_v
+                    per_track_app[obj.track_id] = app_v if app_v is not None else cached_app
+                else:
+                    per_track_app[obj.track_id] = cached_app
+
+        resolved_labels: Dict[int, str] = {}
+        face_boxes: List[Tuple[Tuple[float, ...], str]] = []
+        with self._live_state_lock:
+            active_other_cam_pids = self._active_other_cam_set(camera_id, now)
+            unbound_objs: List[TrackedObject] = []
+
+            for obj in tracked_objects:
+                tkey = (camera_id, obj.track_id)
+                bound = self._track_to_person.get(tkey)
+                if bound is None:
+                    unbound_objs.append(obj)
+                    continue
+                pid = bound[0]
+                if pid in active_other_cam_pids:
+                    owner = self._active_owner_by_pid.get(pid)
+                    if owner is not None and owner[0] != camera_id and owner[2] <= self._pid_lock_time.get(tkey, now):
+                        self._evict_track_binding(tkey)
+                        used_pids_in_cam.discard(pid)
+                        unbound_objs.append(obj)
+                        continue
+                prof = self._profiles.get(pid)
+                if prof is None:
+                    self._evict_track_binding(tkey)
+                    unbound_objs.append(obj)
+                    continue
+
+                ff = per_track_face.get(obj.track_id)
+                fbox = ff[0] if ff else None
+                det_score = ff[1] if ff else 0.0
+                face_vec = ff[2] if ff else None
+                fsim_check: Optional[float] = None
+                if face_vec is not None and prof.face_embeddings and det_score >= 0.58:
+                    fsim_check = _max_same_shape_cosine(face_vec, prof.face_embeddings)
+                    if fsim_check is not None and fsim_check < 0.28 and det_score >= 0.60:
+                        mm = self._track_face_mismatch.get(tkey, 0) + 1
+                        self._track_face_mismatch[tkey] = mm
+                        if mm >= 2:
+                            self._evict_track_binding(tkey)
+                            used_pids_in_cam.discard(pid)
+                            unbound_objs.append(obj)
+                            continue
+                    elif fsim_check is not None and fsim_check >= 0.34:
+                        self._track_face_mismatch[tkey] = 0
+
+                prof.last_session_seen_epoch = now
+                prof.last_session_camera_id = camera_id
+                app_v = per_track_app.get(obj.track_id)
+                if (
+                    app_v is not None
+                    and not is_overlapped.get(obj.track_id, False)
+                    and fsim_check is not None
+                    and fsim_check >= self.config.face_match_threshold
+                ):
+                    prof.session_appearance = _blend_ema(prof.session_appearance, app_v, alpha=0.30)
+                    self._active_owner_is_face[pid] = True
+
+                resolved_labels[obj.track_id] = prof.display_name
+                if fbox is not None:
+                    face_boxes.append((fbox, prof.display_name))
+
+            # 1-to-1 Hungarian matching across unbound tracks vs available enrolled profiles
+            cand_pids = [p for p in self._profiles if p not in used_pids_in_cam]
+            if unbound_objs and cand_pids:
+                score_mat = np.zeros((len(unbound_objs), len(cand_pids)), dtype=np.float32)
+                cand_meta: Dict[Tuple[int, int], Tuple[float, bool, str]] = {}
+                for r, obj in enumerate(unbound_objs):
+                    tkey = (camera_id, obj.track_id)
+                    ff = per_track_face.get(obj.track_id)
+                    det_score = ff[1] if ff else 0.0
+                    face_vec = ff[2] if (ff and det_score >= 0.54) else None
+                    app_v = per_track_app.get(obj.track_id)
+                    obs_count = int(self._pending_obs.get(tkey, {}).get("obs_count", 1))
+                    for c, pid in enumerate(cand_pids):
+                        prof = self._profiles[pid]
+                        assign_sc, conf, is_face, method = self._score_enrolled_live_candidate(
+                            profile=prof,
+                            face_vec=face_vec,
+                            face_score=det_score,
+                            app_vec=app_v,
+                            camera_id=camera_id,
+                            now_epoch=now,
+                            obs_count=obs_count,
+                        )
+                        # Block simultaneous duplicates on other camera unless verified biometric face supersedes non-face owner
+                        if pid in active_other_cam_pids:
+                            other_is_face = self._active_owner_is_face.get(pid, False)
+                            if not (is_face and conf >= 0.48 and not other_is_face):
+                                assign_sc = 0.0
+                        score_mat[r, c] = assign_sc
+                        cand_meta[(r, c)] = (conf, is_face, method)
+
+                row_ind, col_ind = linear_sum_assignment(-score_mat)
+                for r, c in zip(row_ind, col_ind):
+                    if float(score_mat[r, c]) <= 0.0:
+                        continue
+                    obj = unbound_objs[r]
+                    pid = cand_pids[c]
+                    conf, is_face, _ = cand_meta[(r, c)]
+                    tkey = (camera_id, obj.track_id)
+
+                    # If overtaking an older non-face lock on the other camera, evict the stale remote binding
+                    prev_owner = self._active_owner_by_pid.get(pid)
+                    if prev_owner is not None and prev_owner[0] != camera_id:
+                        self._evict_track_binding((prev_owner[0], prev_owner[1]))
+
+                    prof = self._profiles[pid]
+                    self._track_to_person[tkey] = (pid, conf)
+                    self._pid_lock_time[tkey] = now
+                    self._bound_frame_count[tkey] = 1
+                    self._last_app_refresh[tkey] = now
+                    self._active_owner_by_pid[pid] = (camera_id, obj.track_id, now, now)
+                    self._active_owner_is_face[pid] = is_face
+                    used_pids_in_cam.add(pid)
+                    self._pending_obs.pop(tkey, None)
+
+                    prof.last_session_seen_epoch = now
+                    prof.last_session_camera_id = camera_id
+                    app_v = per_track_app.get(obj.track_id)
+                    if app_v is not None and is_face and not is_overlapped.get(obj.track_id, False):
+                        prof.session_appearance = _blend_ema(prof.session_appearance, app_v, alpha=0.35)
+
+                    resolved_labels[obj.track_id] = prof.display_name
+                    ff = per_track_face.get(obj.track_id)
+                    if ff is not None:
+                        face_boxes.append((ff[0], prof.display_name))
+
+            for obj in tracked_objects:
+                if obj.track_id not in resolved_labels:
+                    resolved_labels[obj.track_id] = bystander_lbl
+
+            for opid, oinfo in list(self._active_owner_by_pid.items()):
+                if oinfo[0] == camera_id and opid not in used_pids_in_cam:
+                    self._active_owner_by_pid.pop(opid, None)
+                    self._active_owner_is_face.pop(opid, None)
+            self._active_pids_by_cam[camera_id] = (set(used_pids_in_cam), now)
+
+            if len(self._pending_obs) > 256:
+                stale = [k for k, v in self._pending_obs.items() if (now - float(v.get("last_epoch", 0.0))) > 30.0]
+                for k in stale:
+                    self._pending_obs.pop(k, None)
+
+        return face_boxes, resolved_labels
+
     def recognize_and_train_live_frame(
         self,
         camera_id: str,
@@ -440,87 +915,10 @@ class CrossingReIDMatcher:
             self._active_pids_by_cam[camera_id] = (set(used_pids_in_cam), now)
 
         # 2. Extract / project faces and deduplicate overlapping person boxes claiming the same face
-        per_track_face: Dict[int, Optional[Tuple[Tuple[float, float, float, float], float, Optional[np.ndarray]]]] = {}
-        claimed_faces: List[Tuple[int, float, float, float]] = []
-        for obj in tracked_objects:
-            tkey = (camera_id, obj.track_id)
-            box = tuple(float(v) for v in obj.box_xyxy)
-            _, run_yunet, embed_face, _ = plan_by_tid[obj.track_id]
-            ff: Optional[Tuple[Tuple[float, float, float, float], float, Optional[np.ndarray]]] = None
-            if run_yunet:
-                ff = self._extract_face_in_box(frame_bgr, box, embed_face=embed_face)
-                if ff is not None:
-                    fbox, det_score, _ = ff
-                    bw = max(1.0, box[2] - box[0])
-                    bh = max(1.0, box[3] - box[1])
-                    self._track_face_cache[tkey] = (
-                        (fbox[0] - box[0]) / bw,
-                        (fbox[1] - box[1]) / bh,
-                        (fbox[2] - box[0]) / bw,
-                        (fbox[3] - box[1]) / bh,
-                        det_score,
-                    )
-                else:
-                    self._track_face_cache.pop(tkey, None)
-            else:
-                cached = self._track_face_cache.get(tkey)
-                if cached is not None:
-                    bw = max(1.0, box[2] - box[0])
-                    bh = max(1.0, box[3] - box[1])
-                    ff = (
-                        (
-                            box[0] + cached[0] * bw,
-                            box[1] + cached[1] * bh,
-                            box[0] + cached[2] * bw,
-                            box[1] + cached[3] * bh,
-                        ),
-                        cached[4],
-                        None,
-                    )
-
-            per_track_face[obj.track_id] = ff
-            if ff is not None:
-                fbox, _, _ = ff
-                fcx = 0.5 * (fbox[0] + fbox[2])
-                fcy = 0.5 * (fbox[1] + fbox[3])
-                hx = 0.5 * (box[0] + box[2])
-                hy = box[1] + 0.16 * max(1.0, box[3] - box[1])
-                hdist = float(np.hypot(fcx - hx, fcy - hy))
-                dup_owner: Optional[int] = None
-                for i, (other_tid, ocx, ocy, odist) in enumerate(claimed_faces):
-                    if np.hypot(fcx - ocx, fcy - ocy) < 28.0:
-                        if hdist < odist:
-                            per_track_face[other_tid] = None
-                            claimed_faces[i] = (obj.track_id, fcx, fcy, hdist)
-                        else:
-                            per_track_face[obj.track_id] = None
-                        dup_owner = other_tid
-                        break
-                if dup_owner is None:
-                    claimed_faces.append((obj.track_id, fcx, fcy, hdist))
+        per_track_face = self._extract_faces_dedup(camera_id, frame_bgr, tracked_objects, plan_by_tid)
 
         # 3. Extract OSNet-AIN appearance embeddings outside the identity-map lock, throttled for low latency
-        is_overlapped: Dict[int, bool] = {}
-        for i, obj_a in enumerate(tracked_objects):
-            ba = obj_a.box_xyxy
-            area_a = max(1.0, float((ba[2] - ba[0]) * (ba[3] - ba[1])))
-            ov = False
-            for j, obj_b in enumerate(tracked_objects):
-                if i == j:
-                    continue
-                bb = obj_b.box_xyxy
-                ix1 = max(float(ba[0]), float(bb[0]))
-                iy1 = max(float(ba[1]), float(bb[1]))
-                ix2 = min(float(ba[2]), float(bb[2]))
-                iy2 = min(float(ba[3]), float(bb[3]))
-                if ix2 > ix1 and iy2 > iy1:
-                    inter = (ix2 - ix1) * (iy2 - iy1)
-                    area_b = max(1.0, float((bb[2] - bb[0]) * (bb[3] - bb[1])))
-                    iou = inter / max(1.0, area_a + area_b - inter)
-                    if iou >= 0.22 or (inter / area_a) >= 0.35:
-                        ov = True
-                        break
-            is_overlapped[obj_a.track_id] = ov
+        is_overlapped = self._compute_overlap_flags(tracked_objects)
 
         per_track_app: Dict[int, Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]] = {}
         bound_app_budget = 1
@@ -1074,7 +1472,7 @@ class CrossingReIDMatcher:
             return ReIDMatchResult(
                 matched=True,
                 person_id="UNKNOWN_TRACK",
-                display_name="Unknown Person",
+                display_name=self.config.bystander_label or "Unknown Person",
                 confidence=best_score,
                 method="unknown_fallback",
             )
@@ -1107,11 +1505,17 @@ class CrossingReIDMatcher:
             weights += 0.40
 
         # Option 1 signal A: face embedding similarity
+        face_sim_val: Optional[float] = None
         if face_vec is not None and profile.face_embeddings:
             face_sim = max(float(np.dot(face_vec, ref)) for ref in profile.face_embeddings)
+            face_sim_val = face_sim
             face_norm = float(np.clip((face_sim + 0.1) / 1.1, 0.0, 1.0))
             weighted_sum += 0.45 * face_norm
             weights += 0.45
+
+        # Reject appearance match immediately if visible face clearly contradicts stored profile
+        if face_sim_val is not None and face_sim_val < 0.32:
+            return 0.0
 
         # Option 1 signal B: reference + session appearance similarity
         app_refs = list(profile.appearance_embeddings)

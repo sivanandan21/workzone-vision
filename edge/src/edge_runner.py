@@ -91,21 +91,28 @@ class EdgePipelineProcessor:
         cam_id: str,
         tracked: list,
         batch: DetectionBatch,
+        resolved_labels: Optional[Dict[int, str]] = None,
     ) -> List[Tuple[Tuple[float, ...], str]]:
         """Build frame-exact green bounding boxes without stale trailing holdover."""
         fresh_boxes: List[Tuple[Tuple[float, ...], str]] = []
         tracked_arr_list = []
+        enrolled_mode = self.reid.identity_store is None and self.reid.has_enrolled_profiles()
+        bystander_lbl = self.config.reid.bystander_label or "Person"
         for obj in tracked:
-            key = (cam_id, obj.track_id)
-            with self._state_lock:
-                pid_tuple = self.reid._track_to_person.get(key)
-            if pid_tuple:
-                perm_name = self.reid.get_permanent_display_name(pid_tuple[0])
-                label = perm_name if perm_name else f"S-{pid_tuple[0]}"
-            elif self.reid.identity_store is not None:
-                label = "Learning..."
-            else:
-                label = f"Person {obj.track_id}"
+            label: Optional[str] = resolved_labels.get(obj.track_id) if resolved_labels else None
+            if not label:
+                key = (cam_id, obj.track_id)
+                with self._state_lock:
+                    pid_tuple = self.reid._track_to_person.get(key)
+                if pid_tuple:
+                    perm_name = self.reid.get_permanent_display_name(pid_tuple[0])
+                    label = perm_name if perm_name else f"S-{pid_tuple[0]}"
+                elif self.reid.identity_store is not None:
+                    label = "Learning..."
+                elif enrolled_mode:
+                    label = bystander_lbl
+                else:
+                    label = f"Person {obj.track_id}"
             arr = np.asarray(obj.box_xyxy, dtype=np.float32)
             fresh_boxes.append((tuple(arr.tolist()), label))
             tracked_arr_list.append(arr)
@@ -120,7 +127,12 @@ class EdgePipelineProcessor:
                 if float(max_ious[idx]) < 0.30:
                     conf = float(batch.scores[idx])
                     arr = np.asarray(batch.boxes_xyxy[idx], dtype=np.float32)
-                    fb_lbl = "Learning..." if self.reid.identity_store is not None else f"Person {conf:.0%}"
+                    if self.reid.identity_store is not None:
+                        fb_lbl = "Learning..."
+                    elif enrolled_mode:
+                        fb_lbl = bystander_lbl
+                    else:
+                        fb_lbl = f"Person {conf:.0%}"
                     fresh_boxes.append((tuple(arr.tolist()), fb_lbl))
 
         return fresh_boxes
@@ -138,8 +150,17 @@ class EdgePipelineProcessor:
         batch = self.detector.detect(frame_bgr)
         tracked = self.trackers[cam_id].update(frame_bgr, batch)
         live_face_boxes: List[Tuple[Tuple[float, ...], str]] = []
+        resolved_labels: Optional[Dict[int, str]] = None
+        enrolled_mode = self.reid.identity_store is None and self.reid.has_enrolled_profiles()
         if self.reid.identity_store is not None:
-            live_face_boxes, _ = self.reid.recognize_and_train_live_frame(
+            live_face_boxes, resolved_labels = self.reid.recognize_and_train_live_frame(
+                cam_id,
+                frame_bgr,
+                tracked,
+                timestamp_epoch=packet.timestamp_epoch,
+            )
+        elif enrolled_mode:
+            live_face_boxes, resolved_labels = self.reid.recognize_enrolled_live_frame(
                 cam_id,
                 frame_bgr,
                 tracked,
@@ -160,8 +181,8 @@ class EdgePipelineProcessor:
                 if self.publisher.queue.pending_count() > 0:
                     self.publisher.flush_pending()
 
-        boxes_labels = self._compute_overlay_boxes(cam_id, tracked, batch)
-        if self.reid.identity_store is not None:
+        boxes_labels = self._compute_overlay_boxes(cam_id, tracked, batch, resolved_labels=resolved_labels)
+        if self.reid.identity_store is not None or enrolled_mode:
             face_boxes_labels = live_face_boxes
         else:
             face_boxes_labels, boxes_labels = self.reid.detect_and_recognize_faces(frame_bgr, boxes_labels)
@@ -544,7 +565,7 @@ def run_edge_service(
     if onnx_path:
         cfg.vexdet.onnx_path = onnx_path
     env_all_people = os.environ.get("EDGE_ALL_PEOPLE", "").strip().lower() in ("1", "true", "yes")
-    if all_people or env_all_people:
+    if (all_people or env_all_people) and (cfg.reid.auto_enroll_from_live or not cfg.reid.enrolled_students):
         cfg.reid.strict_target_mode = False
         cfg.reid.allow_unknown_fallback = True
 
